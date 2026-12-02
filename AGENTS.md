@@ -47,8 +47,10 @@ single Rust `.exe` with no installer and no required config. Core hooks:
   outside the virtual screen, tabbed columns), `mosaic` (GNOME-style natural-size
   centred cluster), or `floating` (Astur places nothing on that workspace).
   Layout is per monitor (`monitor_layouts`), per workspace (`workspace_layouts`),
-  or switched at runtime on the active workspace (`key_cycle_layout`, default
-  `Y` / `Shift+Y`; bar `next_layout` / `previous_layout`).
+  or switched at runtime on the active workspace via the bar-anchored layout
+  picker popup (`key_cycle_layout`, default `Y`, or clicking the bar `layout`
+  widget `layout_menu`; live-previews on `Y`/`Shift+Y`/arrows, `1`-`9` direct
+  pick, `Esc` restores).
 - **Up to 20 virtual workspaces** (`MAX_WORKSPACES`), shared or per-monitor.
 - **Per-monitor status bar** (workspace pills, title, clock, CPU/RAM/battery,
   keyboard language, disk, uptime, custom command text, music buttons, logo;

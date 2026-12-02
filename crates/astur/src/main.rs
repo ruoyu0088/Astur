@@ -1631,6 +1631,7 @@ const SWAP_HINT_CLASS: PCWSTR = w!("astur_swap_hint");
 // whether or not the main key is still held.
 static KEY_FOCUS_PREV_VK: AtomicU32 = AtomicU32::new(0x41);
 static KEY_FOCUS_NEXT_VK: AtomicU32 = AtomicU32::new(0x44);
+static KEY_CYCLE_LAYOUT_VK: AtomicU32 = AtomicU32::new(0x59);
 // True only while a move/resize drag is in progress. Lets the global mouse hook
 // skip the STATE mutex on every mouse-move when nothing is being dragged — and
 // system-wide mouse-move is the single hottest path through this process.
@@ -1934,8 +1935,7 @@ fn bind_cmd(action: config::Action, arg: u16) -> Option<Cmd> {
         A::MoveUp => Cmd::MoveGeo(Dir::Up),
         A::MoveRight => Cmd::MoveGeo(Dir::Right),
         A::MoveDown => Cmd::MoveGeo(Dir::Down),
-        A::NextLayout => Cmd::CycleLayout(1),
-        A::PreviousLayout => Cmd::CycleLayout(-1),
+        A::NextLayout | A::PreviousLayout => Cmd::CycleLayout,
         A::SwitchWorkspace => Cmd::Switch(arg as usize),
         A::MoveToWorkspace => Cmd::MoveToWs(arg as usize),
         A::SwitchMonitorWorkspace => Cmd::SwitchLocal(arg as usize),
@@ -1971,6 +1971,18 @@ unsafe fn main_reset(why: &str) {
         let h = LAUNCHER_HWND.load(Ordering::Relaxed);
         if h != 0 {
             let _ = PostMessageW(hwnd_from(h), WM_LAUNCHER, WPARAM(LA_CLOSE), LPARAM(0));
+        }
+    }
+    if SYSMENU_OPEN.load(Ordering::Relaxed)
+        && SYSMENU_LAYOUT_MODE.load(Ordering::Relaxed)
+        && layout_menu_main_release(
+            LAYOUT_MENU_STEPPED.load(Ordering::Relaxed),
+            LAYOUT_MENU_ARROWS.load(Ordering::Relaxed),
+        )
+    {
+        let h = SYSMENU_HWND.load(Ordering::Relaxed);
+        if h != 0 {
+            let _ = PostMessageW(hwnd_from(h), WM_SYSMENU, WPARAM(SM_CLOSE), LPARAM(0));
         }
     }
     // A hotkey whose key-up was missed would eat its next press, and a
@@ -2177,7 +2189,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 PRESSED[kb.vkCode as usize].store(false, Ordering::Relaxed);
             }
 
-            // System-menu capture mode: route nav keys to the power menu while open.
+            // System-menu / layout-picker capture mode: route nav keys while open.
             if SYSMENU_OPEN.load(Ordering::Relaxed) {
                 let vk = kb.vkCode;
                 if !is_modifier_vk(vk) {
@@ -2188,19 +2200,52 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                             let post = |a: usize| {
                                 let _ = PostMessageW(hwnd, WM_SYSMENU, WPARAM(a), LPARAM(0));
                             };
+                            let layout_mode = SYSMENU_LAYOUT_MODE.load(Ordering::Relaxed);
                             if vk == VK_ESCAPE.0 as u32 {
-                                // Esc steps back one level (cancel confirm -> back to
-                                // root -> close from root), same as Left/Backspace —
-                                // so Esc in a submenu returns to the menu, not exit.
+                                // Esc steps back one level (or cancels layout preview
+                                // and restores the original layout).
                                 post(SM_BACK);
                             } else if vk == VK_RETURN.0 as u32 {
                                 post(SM_ACTIVATE);
                             } else if vk == VK_UP.0 as u32 {
-                                post(SM_UP);
+                                if layout_mode {
+                                    LAYOUT_MENU_ARROWS.store(true, Ordering::Relaxed);
+                                    post(SM_LAYOUT_PREV);
+                                } else {
+                                    post(SM_UP);
+                                }
                             } else if vk == VK_DOWN.0 as u32 {
-                                post(SM_DOWN);
+                                if layout_mode {
+                                    LAYOUT_MENU_ARROWS.store(true, Ordering::Relaxed);
+                                    post(SM_LAYOUT_NEXT);
+                                } else {
+                                    post(SM_DOWN);
+                                }
                             } else if vk == VK_LEFT.0 as u32 || vk == VK_BACK.0 as u32 {
                                 post(SM_BACK);
+                            } else if layout_mode
+                                && vk == KEY_CYCLE_LAYOUT_VK.load(Ordering::Relaxed)
+                            {
+                                // Stepping with Alt+Y while holding the main key arms
+                                // release-to-confirm (unless arrow keys were used).
+                                if main_held() {
+                                    LAYOUT_MENU_STEPPED.store(true, Ordering::Relaxed);
+                                }
+                                post(if vk_down(VK_SHIFT) {
+                                    SM_LAYOUT_PREV
+                                } else {
+                                    SM_LAYOUT_NEXT
+                                });
+                            } else if layout_mode
+                                && ((0x31..=0x39).contains(&vk) || (0x61..=0x69).contains(&vk))
+                            {
+                                let idx = if vk >= 0x61 { vk - 0x61 } else { vk - 0x31 };
+                                let _ = PostMessageW(
+                                    hwnd,
+                                    WM_SYSMENU,
+                                    WPARAM(SM_PICK),
+                                    LPARAM(idx as isize),
+                                );
                             }
                         }
                     }
@@ -2299,6 +2344,26 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                             );
                         }
                     }
+                    // Layout picker: if the user stepped with Alt+Y / Alt+Shift+Y
+                    // and never used arrow keys, releasing the main key confirms
+                    // and closes the popup.
+                    if SYSMENU_OPEN.load(Ordering::Relaxed)
+                        && SYSMENU_LAYOUT_MODE.load(Ordering::Relaxed)
+                        && layout_menu_main_release(
+                            LAYOUT_MENU_STEPPED.load(Ordering::Relaxed),
+                            LAYOUT_MENU_ARROWS.load(Ordering::Relaxed),
+                        )
+                    {
+                        let h = SYSMENU_HWND.load(Ordering::Relaxed);
+                        if h != 0 {
+                            let _ = PostMessageW(
+                                hwnd_from(h),
+                                WM_SYSMENU,
+                                WPARAM(SM_ACTIVATE),
+                                LPARAM(0),
+                            );
+                        }
+                    }
                     // Release the synthetic Alt so the system task switcher commits.
                     if FAKE_ALT.swap(false, Ordering::Relaxed) {
                         inject_key(VK_MENU, true);
@@ -2314,6 +2379,20 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     }
                 }
                 return LRESULT(1); // apps never see the reserved main key
+            } else if main_vk == 0
+                && up
+                && SYSMENU_OPEN.load(Ordering::Relaxed)
+                && SYSMENU_LAYOUT_MODE.load(Ordering::Relaxed)
+                && matches!(kb.vkCode, 0xA4 | 0xA5 | 0x12 | 0x5B | 0x5C)
+                && layout_menu_main_release(
+                    LAYOUT_MENU_STEPPED.load(Ordering::Relaxed),
+                    LAYOUT_MENU_ARROWS.load(Ordering::Relaxed),
+                )
+            {
+                let h = SYSMENU_HWND.load(Ordering::Relaxed);
+                if h != 0 {
+                    let _ = PostMessageW(hwnd_from(h), WM_SYSMENU, WPARAM(SM_ACTIVATE), LPARAM(0));
+                }
             }
 
             // Swap-workspace mode (main+P). A / D (key_focus_prev / next)
@@ -3392,9 +3471,22 @@ enum Cmd {
     },
     Extra(usize), // compiled extra-hotkey index; strings stay off the hook path
     SetLayout(String),
-    /// Alt+Y / Alt+Shift+Y: this workspace's next (> 0) / previous layout.
-    /// Not SetLayout("next"): that String would allocate on the hook path.
-    CycleLayout(i8),
+    /// Alt+Y / Alt+Shift+Y: open the layout picker popup for this workspace.
+    CycleLayout,
+    /// Live preview / confirmation from the layout picker popup for `hmon`'s
+    /// active workspace (does not steal focused_mon).
+    LayoutMenuApply {
+        hmon: isize,
+        layout: &'static str,
+    },
+    /// Esc in the layout picker popup: restore the exact workspace state from
+    /// before the popup opened.
+    LayoutMenuRestore {
+        hmon: isize,
+        ws: usize,
+        layout: Option<&'static str>,
+        maximized: bool,
+    },
     ToggleScratchpad,
     /// Config changed; apply live. true = full (an explicit reload redoes
     /// everything), false = only the groups that differ from mgr.cfg.
@@ -3491,7 +3583,9 @@ impl Cmd {
             Cmd::BarAction { .. } => "BarAction",
             Cmd::Extra(_) => "Extra",
             Cmd::SetLayout(_) => "SetLayout",
-            Cmd::CycleLayout(_) => "CycleLayout",
+            Cmd::CycleLayout => "CycleLayout",
+            Cmd::LayoutMenuApply { .. } => "LayoutMenuApply",
+            Cmd::LayoutMenuRestore { .. } => "LayoutMenuRestore",
             Cmd::ToggleScratchpad => "ToggleScratchpad",
             Cmd::Reload(..) => "Reload",
             Cmd::BarRefresh => "BarRefresh",
@@ -3636,6 +3730,7 @@ fn apply_hook_config(cfg: &Config) {
     }
     KEY_FOCUS_PREV_VK.store(cfg.key_focus_prev, Ordering::Relaxed);
     KEY_FOCUS_NEXT_VK.store(cfg.key_focus_next, Ordering::Relaxed);
+    KEY_CYCLE_LAYOUT_VK.store(cfg.key_cycle_layout, Ordering::Relaxed);
     publish_binds(cfg.main_key, &keys.binds);
     // Enable/disable the taskbar-hiding feature to match the new config.
     unsafe {
@@ -3771,6 +3866,7 @@ struct BarLayout {
     pills: Vec<(i32, i32)>,       // each workspace mark's x-range
     apps: Vec<(i32, i32, isize)>, // (x0, x1, hwnd)
     vol: (i32, i32),              // volume widget x-range (0,0 = not shown)
+    layout: Option<(i32, i32)>,   // layout widget x-range in bar client coords
     hits: Vec<BarHit>,            // widgets with a click action
     hover: bool,                  // `hover` was on for this layout
     pill_under: u32,              // the colour under the marks / app buttons,
@@ -3797,6 +3893,9 @@ const NO_HOVER: i64 = i64::MIN;
 /// Main thread only (bar_wndproc): a move repaints only when it changes.
 static BAR_HOVER_ID: AtomicI64 = AtomicI64::new(NO_HOVER);
 static BAR_LAYOUTS: Mutex<Option<HashMap<isize, BarLayout>>> = Mutex::new(None);
+// Per-monitor screen rect of the bar's `layout` widget, published on each bar
+// paint so the layout picker popup anchors directly above or below it.
+static BAR_LAYOUT_ANCHORS: Mutex<Option<HashMap<isize, RECT>>> = Mutex::new(None);
 static BAR_HOVER_HWND: AtomicIsize = AtomicIsize::new(0);
 static BAR_HOVER_APP: AtomicIsize = AtomicIsize::new(0);
 /// The bar holding a TME_LEAVE request (0 = none). Main thread only (bar_wndproc).
@@ -7230,6 +7329,7 @@ unsafe fn ipc_dispatch(line: &str) -> String {
         "browser" => push_cmd(Cmd::LaunchBrowser),
         "launcher" => open_launcher_popup(),
         "system_menu" => open_system_popup(),
+        "layout_menu" => push_cmd(Cmd::CycleLayout),
         "reload" => reload_config_now(),
         // Arbitrary exec is opt-in. Astur can otherwise be used as a
         // convenient parent process by anything already running as the user
@@ -13890,11 +13990,74 @@ unsafe fn open_system_popup() {
     {
         return;
     }
+    SYSMENU_LAYOUT_MODE.store(false, Ordering::Relaxed);
+    LAYOUT_MENU_STEPPED.store(false, Ordering::Relaxed);
+    LAYOUT_MENU_ARROWS.store(false, Ordering::Relaxed);
     let h = SYSMENU_HWND.load(Ordering::Relaxed);
     if h != 0 {
         let _ = PostMessageW(hwnd_from(h), WM_SYSMENU, WPARAM(SM_OPEN), LPARAM(0));
     } else {
         SYSMENU_OPEN.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Open the layout picker popup anchored to monitor `mi`'s bar `layout` widget
+/// (or centred on `mi` when no bar/widget is visible). Manager thread.
+unsafe fn open_layout_popup(mgr: &Manager, mi: usize) {
+    let Some(mon) = mgr.monitors.get(mi) else {
+        return;
+    };
+    let wi = mon.active;
+    let Some(ws) = mon.workspaces.get(wi) else {
+        return;
+    };
+    if LAUNCHER_OPEN.load(Ordering::Relaxed) || SYSMENU_OPEN.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let cur = mgr.base_layout_at(mi, wi);
+    let orig_idx = config::LAYOUTS.iter().position(|&l| l == cur).unwrap_or(0);
+    let gws = mgr.ml_to_global(mi, wi);
+    let name = mgr
+        .cfg
+        .workspace_names
+        .get(gws)
+        .map(String::as_str)
+        .unwrap_or("");
+    let ws_label = if name.is_empty() {
+        format!("WS {}", gws + 1)
+    } else {
+        format!("WS {} \u{2022} {name}", gws + 1)
+    };
+    let anchor = (BAR_HEIGHT.load(Ordering::Relaxed) > 0)
+        .then(|| {
+            BAR_LAYOUT_ANCHORS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&mon.hmon).copied())
+        })
+        .flatten();
+    *SYSMENU_PENDING_LAYOUT.lock().unwrap() = Some(LayoutMenuState {
+        hmon: mon.hmon,
+        work_area: mon.work_area,
+        anchor,
+        bar_bottom: mgr.cfg.bar_bottom,
+        ws: wi,
+        ws_label,
+        orig_idx,
+        orig_layout: ws.layout,
+        orig_maximized: ws.maximized,
+    });
+    SYSMENU_LAYOUT_MODE.store(true, Ordering::Relaxed);
+    LAYOUT_MENU_STEPPED.store(false, Ordering::Relaxed);
+    LAYOUT_MENU_ARROWS.store(false, Ordering::Relaxed);
+    let h = SYSMENU_HWND.load(Ordering::Relaxed);
+    if h != 0 {
+        let _ = PostMessageW(hwnd_from(h), WM_SYSMENU, WPARAM(SM_OPEN_LAYOUT), LPARAM(0));
+    } else {
+        SYSMENU_LAYOUT_MODE.store(false, Ordering::Relaxed);
+        SYSMENU_OPEN.store(false, Ordering::Relaxed);
+        *SYSMENU_PENDING_LAYOUT.lock().unwrap() = None;
     }
 }
 
@@ -13956,6 +14119,7 @@ unsafe fn run_action(mgr: &mut Manager, action: &str, argument: &str) {
         "scratchpad" => toggle_scratchpad(mgr),
         "launcher" => open_launcher_popup(),
         "system_menu" => open_system_popup(),
+        "layout_menu" => open_layout_popup(mgr, mgr.focused_mon),
         "reload" => reload_config_now(),
         _ => {}
     }
@@ -14023,6 +14187,11 @@ unsafe fn run_bar_action(mgr: &mut Manager, hmon: isize, wgt: u8, button: u8, su
         // The clicked bar's monitor, leaving focused_mon alone: the bar is
         // NOACTIVATE, so the real focus never moved and the next hotkey must
         // still act on the window the user is typing in.
+        "layout_menu" => {
+            if let Some(mi) = mgr.mon_by_hmon(hmon) {
+                open_layout_popup(mgr, mi);
+            }
+        }
         "next_layout" | "previous_layout" => {
             if let Some(mi) = mgr.mon_by_hmon(hmon) {
                 let step = if act == "next_layout" {
@@ -14953,9 +15122,35 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         // The focused monitor's active workspace only (#28). The extra
         // hotkey `layout` and the IPC verb both arrive here.
         Cmd::SetLayout(layout) => set_workspace_layout(mgr, mgr.focused_mon, &layout),
-        Cmd::CycleLayout(d) => {
-            let step = if d > 0 { "next" } else { "previous" };
-            set_workspace_layout(mgr, mgr.focused_mon, step);
+        Cmd::CycleLayout => open_layout_popup(mgr, mgr.focused_mon),
+        Cmd::LayoutMenuApply { hmon, layout } => {
+            if let Some(mi) = mgr.mon_by_hmon(hmon) {
+                set_workspace_layout(mgr, mi, layout);
+            }
+        }
+        Cmd::LayoutMenuRestore {
+            hmon,
+            ws,
+            layout,
+            maximized,
+        } => {
+            if let Some(mi) = mgr.mon_by_hmon(hmon) {
+                if ws < mgr.monitors[mi].workspaces.len() {
+                    let was_scrolling = mgr.is_scrolling(mi, ws);
+                    {
+                        let w = &mut mgr.monitors[mi].workspaces[ws];
+                        w.layout = layout;
+                        w.maximized = maximized;
+                    }
+                    if was_scrolling && !mgr.is_scrolling(mi, ws) {
+                        cold_clear();
+                    }
+                    ensure_visible(mgr, mi, ws);
+                    if ws == mgr.monitors[mi].active {
+                        retile_monitor(mgr, mi);
+                    }
+                }
+            }
         }
         Cmd::ToggleScratchpad => toggle_scratchpad(mgr),
         Cmd::ToggleTaskbar => request_taskbar_toggle(),
@@ -19090,6 +19285,8 @@ fn bar_hits(
             wgt => {
                 if wgt == BarWidget::Volume {
                     lay.vol = (it.x, it.x + it.w);
+                } else if wgt == BarWidget::Layout {
+                    lay.layout = Some((it.x - p, it.x + it.w + p));
                 }
                 let acts = st.clicks[wgt as usize];
                 if acts != [0; 3] {
@@ -19763,6 +19960,30 @@ unsafe fn paint_bar(h: HWND) {
     let lay = render_bar(&cv, &data, hmon, dpi, hovered, pointer_x);
     if dib.is_some() {
         let _ = BitBlt(win_hdc, 0, 0, w, h_px, cv.hdc, 0, 0, SRCCOPY);
+    }
+    // Publish this bar's layout widget screen rect so the layout picker anchors
+    // directly above or below it on this monitor.
+    {
+        let mut wr = RECT::default();
+        let anchor = lay
+            .layout
+            .filter(|_| GetWindowRect(h, &mut wr).is_ok())
+            .map(|(l, r)| RECT {
+                left: wr.left + l,
+                top: wr.top,
+                right: wr.left + r,
+                bottom: wr.bottom,
+            });
+        let mut anchors = BAR_LAYOUT_ANCHORS.lock().unwrap();
+        let map = anchors.get_or_insert_with(HashMap::new);
+        match anchor {
+            Some(r) => {
+                map.insert(hmon, r);
+            }
+            None => {
+                map.remove(&hmon);
+            }
+        }
     }
     // Publish this bar's hit ranges for the wndproc mouse handlers.
     BAR_LAYOUTS
@@ -26409,6 +26630,12 @@ const SM_DOWN: usize = 2;
 const SM_ACTIVATE: usize = 3;
 const SM_CLOSE: usize = 4;
 const SM_BACK: usize = 5; // up one level (submenu -> root), or close from root
+const SM_OPEN_LAYOUT: usize = 6; // layout picker anchored to bar's layout widget
+const SM_LAYOUT_NEXT: usize = 7; // step +1 (wrapping) with live preview
+const SM_LAYOUT_PREV: usize = 8; // step -1 (wrapping) with live preview
+const SM_PICK: usize = 9; // 1-9 direct pick (LPARAM = 0-based index)
+
+const LAYOUT_MENU_W_DIPS: i32 = 310;
 
 #[inline]
 fn sm_w() -> i32 {
@@ -26428,6 +26655,12 @@ fn sm_footer() -> i32 {
 
 static SYSMENU_OPEN: AtomicBool = AtomicBool::new(false);
 static SYSMENU_HWND: AtomicIsize = AtomicIsize::new(0);
+// True while the open sysmenu is the layout picker (read lock-free by keyboard_proc).
+static SYSMENU_LAYOUT_MODE: AtomicBool = AtomicBool::new(false);
+// Gesture flags for the layout picker: stepped via Alt+Y while holding main key,
+// and whether Up/Down arrow keys were pressed (disarms release-to-confirm).
+static LAYOUT_MENU_STEPPED: AtomicBool = AtomicBool::new(false);
+static LAYOUT_MENU_ARROWS: AtomicBool = AtomicBool::new(false);
 // Menu bounds (screen coords), published by sysmenu_layout for the mouse hook's
 // click-outside-dismiss + wheel routing (same scheme as the launcher).
 static SYSMENU_RECT_L: AtomicI32 = AtomicI32::new(0);
@@ -26437,6 +26670,80 @@ static SYSMENU_RECT_B: AtomicI32 = AtomicI32::new(0);
 // Hover-select move baseline (see LAUNCHER_LAST_MX).
 static SYSMENU_LAST_MX: AtomicI32 = AtomicI32::new(i32::MIN);
 static SYSMENU_LAST_MY: AtomicI32 = AtomicI32::new(i32::MIN);
+
+#[derive(Clone)]
+struct LayoutMenuState {
+    hmon: isize,
+    work_area: RECT,
+    anchor: Option<RECT>,
+    bar_bottom: bool,
+    ws: usize,
+    ws_label: String,
+    orig_idx: usize,
+    orig_layout: Option<&'static str>,
+    orig_maximized: bool,
+}
+static SYSMENU_PENDING_LAYOUT: Mutex<Option<LayoutMenuState>> = Mutex::new(None);
+
+/// Display name and short hint for each layout in `config::LAYOUTS`. Pure.
+fn layout_menu_info(name: &str) -> (&'static str, &'static str) {
+    match name {
+        "dwindle" => ("Dwindle", "Spiral split"),
+        "master" => ("Master", "Main + stack"),
+        "columns" => ("Columns", "Vertical strips"),
+        "rows" => ("Rows", "Horizontal strips"),
+        "grid" => ("Grid", "Balanced grid"),
+        "monocle" => ("Monocle", "One window full"),
+        "scrolling" => ("Scrolling", "Scrollable strip"),
+        "mosaic" => ("Mosaic", "Natural cluster"),
+        "floating" => ("Floating", "Unplaced"),
+        _ => ("Layout", ""),
+    }
+}
+
+/// Should releasing the main key confirm and close the layout picker?
+/// Only when the user stepped with Alt+Y / Alt+Shift+Y while holding the main
+/// key AND never used arrow keys (tapping Alt+Y once and releasing leaves the
+/// menu open so arrow keys / 1-9 / mouse clicks work). Pure.
+fn layout_menu_main_release(stepped: bool, arrows: bool) -> bool {
+    stepped && !arrows
+}
+
+/// Wrapping index step for the layout picker. Pure.
+fn layout_menu_step(sel: usize, len: usize, delta: i32) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (sel as i32 + delta).rem_euclid(len as i32) as usize
+}
+
+/// Screen (x, y) for a popup of size (pw, ph) anchored directly below (top bar)
+/// or above (bottom bar) `anchor` inside `wa`, clamped so it stays on screen.
+/// Centres in `wa` when no anchor is available. Pure.
+fn layout_menu_pos(
+    wa: RECT,
+    anchor: Option<RECT>,
+    bar_bottom: bool,
+    pw: i32,
+    ph: i32,
+    gap: i32,
+) -> (i32, i32) {
+    let clamp = |v: i32, lo: i32, hi: i32| if hi >= lo { v.clamp(lo, hi) } else { lo };
+    let Some(a) = anchor else {
+        return (
+            wa.left + (wa.right - wa.left - pw) / 2,
+            wa.top + (wa.bottom - wa.top - ph) / 2,
+        );
+    };
+    let cx = (a.left + a.right) / 2;
+    let x = clamp(cx - pw / 2, wa.left + gap, wa.right - gap - pw);
+    let y = if bar_bottom {
+        clamp(a.top - gap - ph, wa.top + gap, wa.bottom - gap - ph)
+    } else {
+        clamp(a.bottom + gap, wa.top + gap, wa.bottom - gap - ph)
+    };
+    (x, y)
+}
 
 #[derive(Clone, PartialEq)]
 enum SysAct {
@@ -26634,6 +26941,7 @@ struct SysMenuState {
     sel: usize,
     confirm: bool,
     stack: Vec<(String, Vec<SysItem>)>,
+    layout_menu: Option<LayoutMenuState>,
 }
 static SYSMENU_STATE: Mutex<SysMenuState> = Mutex::new(SysMenuState {
     items: Vec::new(),
@@ -26641,6 +26949,7 @@ static SYSMENU_STATE: Mutex<SysMenuState> = Mutex::new(SysMenuState {
     sel: 0,
     confirm: false,
     stack: Vec::new(),
+    layout_menu: None,
 });
 /// A custom system-menu icon, from SYSMENU_ICON_CACHE keyed by (source, px,
 /// stamp). Keyed on the source alone it kept the first size it resolved at,
@@ -26795,25 +27104,41 @@ unsafe fn sysmenu_exec(act: SysAct) {
         SysAct::Command(target) => launcher_launch(&target),
     }
 }
-/// Size + center the menu to the current level's row count, then repaint.
+/// Size + position the menu to the current level's row count, then repaint.
+/// In layout-picker mode, anchors above or below the bar's `layout` widget on
+/// the target monitor; otherwise centres on the cursor's monitor.
 unsafe fn sysmenu_layout(h: HWND) {
-    let n = SYSMENU_STATE.lock().unwrap().items.len() as i32;
+    let (n, lm) = {
+        let st = SYSMENU_STATE.lock().unwrap();
+        (st.items.len() as i32, st.layout_menu.clone())
+    };
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
-    // Same rule as the launcher: adopt the monitor's scale before reading any
-    // metric.
-    set_ui_dpi(dpi_at(pt));
-    let wa = work_area_at(pt);
-    let hgt = sm_header() + 6 + n * la_row_h() + sm_footer() + 6;
-    let x = (wa.left + wa.right) / 2 - sm_w() / 2;
-    let y = (wa.top + wa.bottom) / 2 - hgt / 2;
-    let _ = SetWindowPos(h, HWND_TOPMOST, x, y, sm_w(), hgt, SWP_NOACTIVATE);
-    shape_popup(h, sm_w(), hgt);
+    let (pw, hgt, x, y) = if let Some(lm) = lm {
+        set_ui_dpi(monitor_dpi(lm.hmon));
+        let pw = dpi_px(LAYOUT_MENU_W_DIPS, ui_dpi());
+        let hgt = sm_header() + 6 + n * la_row_h() + sm_footer() + 6;
+        let gap = dpi_px(6, ui_dpi());
+        let (x, y) = layout_menu_pos(lm.work_area, lm.anchor, lm.bar_bottom, pw, hgt, gap);
+        (pw, hgt, x, y)
+    } else {
+        // Same rule as the launcher: adopt the monitor's scale before reading any
+        // metric.
+        set_ui_dpi(dpi_at(pt));
+        let wa = work_area_at(pt);
+        let pw = sm_w();
+        let hgt = sm_header() + 6 + n * la_row_h() + sm_footer() + 6;
+        let x = (wa.left + wa.right) / 2 - pw / 2;
+        let y = (wa.top + wa.bottom) / 2 - hgt / 2;
+        (pw, hgt, x, y)
+    };
+    let _ = SetWindowPos(h, HWND_TOPMOST, x, y, pw, hgt, SWP_NOACTIVATE);
+    shape_popup(h, pw, hgt);
     // Publish bounds for the hook's click-outside dismiss + wheel routing, and
     // re-seed the hover baseline (the menu just moved/resized under the cursor).
     SYSMENU_RECT_L.store(x, Ordering::Relaxed);
     SYSMENU_RECT_T.store(y, Ordering::Relaxed);
-    SYSMENU_RECT_R.store(x + sm_w(), Ordering::Relaxed);
+    SYSMENU_RECT_R.store(x + pw, Ordering::Relaxed);
     SYSMENU_RECT_B.store(y + hgt, Ordering::Relaxed);
     SYSMENU_LAST_MX.store(pt.x, Ordering::Relaxed);
     SYSMENU_LAST_MY.store(pt.y, Ordering::Relaxed);
@@ -26846,6 +27171,36 @@ unsafe fn sysmenu_show(h: HWND) {
         st.sel = 0;
         st.confirm = false;
         st.stack.clear();
+        st.layout_menu = None;
+    }
+    sysmenu_layout(h);
+    apply_acrylic(h, ACRYLIC_ON.load(Ordering::Relaxed));
+    let _ = ShowWindow(h, SW_SHOWNA);
+}
+
+unsafe fn sysmenu_show_layout(h: HWND) {
+    let Some(lm) = SYSMENU_PENDING_LAYOUT.lock().unwrap().take() else {
+        sysmenu_close(h);
+        return;
+    };
+    {
+        let mut st = SYSMENU_STATE.lock().unwrap();
+        st.items = config::LAYOUTS
+            .iter()
+            .map(|&name| {
+                let (label, _) = layout_menu_info(name);
+                SysItem {
+                    label: label.to_string(),
+                    icon: name.to_string(),
+                    kind: SysKind::Action(SysAct::Reload, false), // handled by layout_menu branch
+                }
+            })
+            .collect();
+        st.title = format!("Layout  \u{2022}  {}", lm.ws_label);
+        st.sel = lm.orig_idx.min(st.items.len().saturating_sub(1));
+        st.confirm = false;
+        st.stack.clear();
+        st.layout_menu = Some(lm);
     }
     sysmenu_layout(h);
     apply_acrylic(h, ACRYLIC_ON.load(Ordering::Relaxed));
@@ -26854,6 +27209,9 @@ unsafe fn sysmenu_show(h: HWND) {
 
 unsafe fn sysmenu_close(h: HWND) {
     let _ = ShowWindow(h, SW_HIDE);
+    SYSMENU_LAYOUT_MODE.store(false, Ordering::Relaxed);
+    LAYOUT_MENU_STEPPED.store(false, Ordering::Relaxed);
+    LAYOUT_MENU_ARROWS.store(false, Ordering::Relaxed);
     SYSMENU_OPEN.store(false, Ordering::Relaxed);
     let mut st = SYSMENU_STATE.lock().unwrap();
     st.items.clear();
@@ -26861,6 +27219,7 @@ unsafe fn sysmenu_close(h: HWND) {
     st.sel = 0;
     st.confirm = false;
     st.stack.clear();
+    st.layout_menu = None;
 }
 
 unsafe fn sysmenu_paint(h: HWND) {
@@ -26952,6 +27311,58 @@ unsafe fn sysmenu_paint(h: HWND) {
         } else {
             SetTextColor(hdc, COLORREF(p.fg));
         }
+        if let Some(lm) = &st.layout_menu {
+            let num_w = dpi_px(22, ui_dpi());
+            let mut nr = RECT {
+                left: row.left + dpi_px(10, ui_dpi()),
+                top,
+                right: row.left + dpi_px(10, ui_dpi()) + num_w,
+                bottom: top + la_row_h(),
+            };
+            SetTextColor(hdc, COLORREF(if i == st.sel { p.selfg } else { p.dim }));
+            let mut nv: Vec<u16> = format!("{}", i + 1).encode_utf16().collect();
+            DrawTextW(
+                hdc,
+                &mut nv,
+                &mut nr,
+                DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SetTextColor(hdc, COLORREF(if i == st.sel { p.selfg } else { p.fg }));
+            let name = if i == lm.orig_idx {
+                format!("{}  \u{2022}", item.label)
+            } else {
+                item.label.clone()
+            };
+            let mut r = RECT {
+                left: nr.right + dpi_px(4, ui_dpi()),
+                ..row
+            };
+            let mut v: Vec<u16> = name.encode_utf16().collect();
+            DrawTextW(
+                hdc,
+                &mut v,
+                &mut r,
+                DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let (_, desc) = layout_menu_info(&item.icon);
+            if !desc.is_empty() {
+                SetTextColor(hdc, COLORREF(if i == st.sel { p.selfg } else { p.dim }));
+                let mut dr = RECT {
+                    left: r.left,
+                    top,
+                    right: row.right - dpi_px(12, ui_dpi()),
+                    bottom: top + la_row_h(),
+                };
+                let mut dv: Vec<u16> = desc.encode_utf16().collect();
+                DrawTextW(
+                    hdc,
+                    &mut dv,
+                    &mut dr,
+                    DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_RIGHT,
+                );
+            }
+            continue;
+        }
         let icon_x = row.left + 10;
         let icon_y = top + (la_row_h() - la_icon_px()) / 2;
         let icon_color = if i == st.sel { p.selfg } else { p.dim };
@@ -27001,7 +27412,9 @@ unsafe fn sysmenu_paint(h: HWND) {
     }
 
     let fy = rc.bottom - sm_footer();
-    let label = if st.confirm {
+    let label = if st.layout_menu.is_some() {
+        "Y/Arrows preview  \u{2022}  1-9 jump  \u{2022}  Esc cancel".to_string()
+    } else if st.confirm {
         format!(
             "Press Enter again to {}  \u{2022}  Esc cancels",
             st.items[st.sel].label.to_ascii_lowercase()
@@ -27041,11 +27454,44 @@ unsafe extern "system" fn sysmenu_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARA
         WM_SYSMENU => {
             match w.0 {
                 SM_OPEN => sysmenu_show(h),
+                SM_OPEN_LAYOUT => sysmenu_show_layout(h),
+                SM_LAYOUT_NEXT | SM_LAYOUT_PREV => {
+                    let delta = if w.0 == SM_LAYOUT_NEXT { 1 } else { -1 };
+                    let preview = {
+                        let mut st = SYSMENU_STATE.lock().unwrap();
+                        let n = st.items.len();
+                        if n > 0 {
+                            st.sel = layout_menu_step(st.sel, n, delta);
+                        }
+                        st.layout_menu
+                            .as_ref()
+                            .and_then(|lm| config::LAYOUTS.get(st.sel).map(|&l| (lm.hmon, l)))
+                    };
+                    if let Some((hmon, layout)) = preview {
+                        push_cmd(Cmd::LayoutMenuApply { hmon, layout });
+                    }
+                    let _ = InvalidateRect(h, None, BOOL(0));
+                }
+                SM_PICK => {
+                    let idx = l.0 as usize;
+                    let pick = {
+                        let st = SYSMENU_STATE.lock().unwrap();
+                        st.layout_menu
+                            .as_ref()
+                            .and_then(|lm| config::LAYOUTS.get(idx).map(|&l| (lm.hmon, l)))
+                    };
+                    if let Some((hmon, layout)) = pick {
+                        sysmenu_close(h);
+                        push_cmd(Cmd::LayoutMenuApply { hmon, layout });
+                    }
+                }
                 SM_UP => {
                     {
                         let mut st = SYSMENU_STATE.lock().unwrap();
                         st.confirm = false;
-                        if st.sel > 0 {
+                        if st.layout_menu.is_some() {
+                            st.sel = layout_menu_step(st.sel, st.items.len(), -1);
+                        } else if st.sel > 0 {
                             st.sel -= 1;
                         }
                     }
@@ -27056,7 +27502,9 @@ unsafe extern "system" fn sysmenu_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARA
                         let mut st = SYSMENU_STATE.lock().unwrap();
                         st.confirm = false;
                         let n = st.items.len();
-                        if st.sel + 1 < n {
+                        if st.layout_menu.is_some() {
+                            st.sel = layout_menu_step(st.sel, n, 1);
+                        } else if st.sel + 1 < n {
                             st.sel += 1;
                         }
                     }
@@ -27067,27 +27515,35 @@ unsafe extern "system" fn sysmenu_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARA
                         Drill,
                         Confirm,
                         Run(SysAct),
+                        ApplyLayout(isize, &'static str),
                     }
                     let nav = {
                         let mut st = SYSMENU_STATE.lock().unwrap();
-                        let Some(item) = st.items.get(st.sel).cloned() else {
-                            return LRESULT(0);
-                        };
-                        match item.kind {
-                            SysKind::Category(sub) => {
-                                let old_title = std::mem::replace(&mut st.title, item.label);
-                                let old_items = std::mem::replace(&mut st.items, sub);
-                                st.stack.push((old_title, old_items));
-                                st.sel = 0;
-                                st.confirm = false;
-                                Nav::Drill
-                            }
-                            SysKind::Action(act, needs_confirm) => {
-                                if needs_confirm && !st.confirm {
-                                    st.confirm = true;
-                                    Nav::Confirm
-                                } else {
-                                    Nav::Run(act)
+                        if let Some(lm) = &st.layout_menu {
+                            let Some(&layout) = config::LAYOUTS.get(st.sel) else {
+                                return LRESULT(0);
+                            };
+                            Nav::ApplyLayout(lm.hmon, layout)
+                        } else {
+                            let Some(item) = st.items.get(st.sel).cloned() else {
+                                return LRESULT(0);
+                            };
+                            match item.kind {
+                                SysKind::Category(sub) => {
+                                    let old_title = std::mem::replace(&mut st.title, item.label);
+                                    let old_items = std::mem::replace(&mut st.items, sub);
+                                    st.stack.push((old_title, old_items));
+                                    st.sel = 0;
+                                    st.confirm = false;
+                                    Nav::Drill
+                                }
+                                SysKind::Action(act, needs_confirm) => {
+                                    if needs_confirm && !st.confirm {
+                                        st.confirm = true;
+                                        Nav::Confirm
+                                    } else {
+                                        Nav::Run(act)
+                                    }
                                 }
                             }
                         }
@@ -27101,6 +27557,10 @@ unsafe extern "system" fn sysmenu_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARA
                             sysmenu_close(h);
                             sysmenu_exec(action);
                         }
+                        Nav::ApplyLayout(hmon, layout) => {
+                            sysmenu_close(h);
+                            push_cmd(Cmd::LayoutMenuApply { hmon, layout });
+                        }
                     }
                 }
                 SM_BACK => {
@@ -27108,10 +27568,13 @@ unsafe extern "system" fn sysmenu_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARA
                         Repaint,
                         Layout,
                         Close,
+                        RestoreLayout(isize, usize, Option<&'static str>, bool),
                     }
                     let action = {
                         let mut st = SYSMENU_STATE.lock().unwrap();
-                        if st.confirm {
+                        if let Some(lm) = &st.layout_menu {
+                            Back::RestoreLayout(lm.hmon, lm.ws, lm.orig_layout, lm.orig_maximized)
+                        } else if st.confirm {
                             st.confirm = false;
                             Back::Repaint
                         } else if let Some((title, items)) = st.stack.pop() {
@@ -27129,12 +27592,23 @@ unsafe extern "system" fn sysmenu_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARA
                         }
                         Back::Layout => sysmenu_layout(h),
                         Back::Close => sysmenu_close(h),
+                        Back::RestoreLayout(hmon, ws, layout, maximized) => {
+                            sysmenu_close(h);
+                            push_cmd(Cmd::LayoutMenuRestore {
+                                hmon,
+                                ws,
+                                layout,
+                                maximized,
+                            });
+                        }
                     }
                 }
                 SM_CLOSE => {
                     let cancel_only = {
                         let mut st = SYSMENU_STATE.lock().unwrap();
-                        if st.confirm {
+                        if st.layout_menu.is_some() {
+                            false
+                        } else if st.confirm {
                             st.confirm = false;
                             true
                         } else {
@@ -31178,13 +31652,13 @@ mod tests {
         unsafe { set_workspace_layout(&mut mgr, 1, "bogus") };
         unsafe { set_workspace_layout(&mut mgr, 9, "grid") };
         assert_eq!(mgr.layout_at(1, 0), want);
-        // CycleLayout steps the focused monitor's active workspace both ways.
+        // set_workspace_layout steps the active workspace both ways.
         unsafe { set_workspace_layout(&mut mgr, 0, "scrolling") };
         for next in ["mosaic", "floating", "dwindle"] {
-            unsafe { process(&mut mgr, Cmd::CycleLayout(1)) };
+            unsafe { set_workspace_layout(&mut mgr, 0, "next") };
             assert_eq!(mgr.layout_at(0, 0), next);
         }
-        unsafe { process(&mut mgr, Cmd::CycleLayout(-1)) };
+        unsafe { set_workspace_layout(&mut mgr, 0, "previous") };
         assert_eq!(mgr.layout_at(0, 0), "floating");
     }
 
@@ -32714,7 +33188,7 @@ mod tests {
             });
         }
         if vk == c.key_cycle_layout {
-            return pick(Cmd::CycleLayout(1), Cmd::CycleLayout(-1));
+            return pick(Cmd::CycleLayout, Cmd::CycleLayout);
         }
         None
     }
@@ -33827,5 +34301,91 @@ mod tests {
             let _ = DestroyWindow(wb);
             let _ = DestroyWindow(wc);
         }
+    }
+
+    #[test]
+    fn layout_menu_anchors_to_bar_widget_and_handles_gestures_and_restore() {
+        // Top bar: directly below the layout widget, centred on it.
+        let wa_top = rect(0, 32, 1920, 1080);
+        let anchor_top = rect(900, 0, 1020, 32);
+        assert_eq!(
+            layout_menu_pos(wa_top, Some(anchor_top), false, 310, 400, 6),
+            (960 - 155, 38)
+        );
+        // Bottom bar: directly above the layout widget.
+        let wa_bot = rect(0, 0, 1920, 1048);
+        let anchor_bot = rect(900, 1048, 1020, 1080);
+        assert_eq!(
+            layout_menu_pos(wa_bot, Some(anchor_bot), true, 310, 400, 6),
+            (960 - 155, 1048 - 6 - 400)
+        );
+        // Right-edge clamp: layout widget near right corner keeps popup inside wa.
+        let anchor_right = rect(1820, 0, 1912, 32);
+        assert_eq!(
+            layout_menu_pos(wa_top, Some(anchor_right), false, 310, 400, 6),
+            (1920 - 6 - 310, 38)
+        );
+        // Left-edge clamp on a negative-X secondary monitor.
+        let wa_left = rect(-1920, 32, 0, 1080);
+        let anchor_left = rect(-1912, 0, -1840, 32);
+        assert_eq!(
+            layout_menu_pos(wa_left, Some(anchor_left), false, 310, 400, 6),
+            (-1920 + 6, 38)
+        );
+        // No anchor (bar hidden / widget absent): falls back to work-area centre.
+        assert_eq!(
+            layout_menu_pos(wa_top, None, false, 310, 400, 6),
+            ((1920 - 310) / 2, 32 + (1048 - 400) / 2)
+        );
+
+        // State machine: release-to-confirm fires ONLY after Alt+Y stepped without arrows.
+        assert!(layout_menu_main_release(true, false));
+        assert!(!layout_menu_main_release(false, false)); // single tap stays open
+        assert!(!layout_menu_main_release(true, true)); // arrows disarm release-to-confirm
+        assert!(!layout_menu_main_release(false, true));
+
+        // Wrapping step across all 9 layouts.
+        let n = config::LAYOUTS.len();
+        assert_eq!(layout_menu_step(0, n, -1), n - 1);
+        assert_eq!(layout_menu_step(n - 1, n, 1), 0);
+        for &name in config::LAYOUTS {
+            let (title, desc) = layout_menu_info(name);
+            assert!(!title.is_empty() && !desc.is_empty(), "{name}");
+        }
+
+        // Live preview on another monitor keeps focused_mon, and Esc restores exact state.
+        let mut mgr = test_manager(2, 2);
+        mgr.monitors[1].workspaces[0].maximized = true;
+        assert_eq!(mgr.monitors[1].workspaces[0].layout, None);
+        let hmon1 = mgr.monitors[1].hmon;
+        unsafe {
+            process(
+                &mut mgr,
+                Cmd::LayoutMenuApply {
+                    hmon: hmon1,
+                    layout: "mosaic",
+                },
+            );
+        }
+        assert_eq!(
+            mgr.focused_mon, 0,
+            "bar layout preview must not steal focus"
+        );
+        assert_eq!(mgr.layout_at(1, 0), "mosaic");
+        assert!(!mgr.monitors[1].workspaces[0].maximized);
+        unsafe {
+            process(
+                &mut mgr,
+                Cmd::LayoutMenuRestore {
+                    hmon: hmon1,
+                    ws: 0,
+                    layout: None,
+                    maximized: true,
+                },
+            );
+        }
+        assert_eq!(mgr.monitors[1].workspaces[0].layout, None);
+        assert!(mgr.monitors[1].workspaces[0].maximized);
+        assert_eq!(mgr.layout_at(1, 0), "monocle");
     }
 }

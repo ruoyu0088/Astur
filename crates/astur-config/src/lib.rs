@@ -360,6 +360,7 @@ pub const BAR_ACTIONS: &[(&str, &str)] = &[
     ("system_menu", "Open the power menu"),
     ("workspace_next", "Next workspace"),
     ("workspace_prev", "Previous workspace"),
+    ("layout_menu", "Open the layout menu"),
     ("next_layout", "Next layout"),
     ("previous_layout", "Previous layout"),
     ("restore_all", "Restore every minimized window"),
@@ -382,6 +383,7 @@ pub const BAR_CLICK_DEFAULTS: &[(&str, [&str; 3])] = &[
     ("disk", ["open_drive", "storage_settings", "none"]),
     ("keyboard", ["next_input", "language_settings", "none"]),
     ("media", ["media_play_pause", "media_next", "none"]),
+    ("layout", ["layout_menu", "none", "none"]),
     ("logo", ["system_menu", "astur_settings", "none"]),
 ];
 
@@ -2309,7 +2311,7 @@ workspace_apps = 0
 #   language_settings next_input storage_settings display_settings
 #   windows_settings astur_settings task_manager open_drive
 #   media_play_pause media_next media_prev launcher system_menu
-#   workspace_next workspace_prev next_layout previous_layout restore_all
+#   workspace_next workspace_prev layout_menu next_layout previous_layout restore_all
 #   switch_workspace N        (go to workspace N)
 #   launch COMMAND            (as extra_hotkeys' launch)
 # Without a line, a click does this (left / right; middle does nothing):
@@ -2321,6 +2323,7 @@ workspace_apps = 0
 #   disk          open_drive / storage_settings
 #   keyboard      next_input / language_settings
 #   media         media_play_pause / media_next
+#   layout        layout_menu / none
 #   logo          system_menu / astur_settings
 #   others        none / none
 # Examples (remove the # to use one):
@@ -6351,6 +6354,7 @@ floating = true"
         // Buttons without a line keep their default; a widget with none
         // listed does nothing.
         assert_eq!(c.bar_click("clock", 0), ("calendar", ""));
+        assert_eq!(c.bar_click("layout", 0), ("layout_menu", ""));
         assert_eq!(c.bar_click("title", 0), ("none", ""));
         assert_eq!(c.bar_click("nonsense", 1), ("none", ""));
         // An unknown action keeps the previous value; empty is the default
