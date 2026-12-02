@@ -165,6 +165,12 @@ pub(crate) fn columns_layout(area: RECT, n: usize, outer: i32, inner: i32) -> Ve
     grid_cells(area, n, n.max(1), outer, inner)
 }
 
+/// Rows (#33): columns turned on its side. Every window full width, stacked
+/// top to bottom, equally tall, all on screen (for portrait monitors).
+pub(crate) fn rows_layout(area: RECT, n: usize, outer: i32, inner: i32) -> Vec<RECT> {
+    grid_cells(area, n, 1, outer, inner)
+}
+
 /// Balanced grid using approximately square cells. Last row stretches across
 /// its available columns rather than leaving dead tiles.
 pub(crate) fn grid_layout(area: RECT, n: usize, outer: i32, inner: i32) -> Vec<RECT> {
@@ -185,6 +191,19 @@ fn grid_cells(area: RECT, n: usize, cols: usize, outer: i32, inner: i32) -> Vec<
         return out;
     }
     let rows = n.div_ceil(cols);
+    // Under 1 px a cell (outer gaps eating the area): stack them on the
+    // inner box, as dwindle's tail does, rather than emit 0-wide cells.
+    if width < cols.min(n) as i32 || height < rows as i32 {
+        return vec![
+            RECT {
+                left,
+                top,
+                right: left + width,
+                bottom: top + height,
+            };
+            n
+        ];
+    }
     let row_gap = fitted_gap(height, rows, inner);
     let row_h = (height - row_gap * (rows.saturating_sub(1) as i32)) / rows as i32;
     for row in 0..rows {
@@ -240,6 +259,347 @@ pub(crate) fn monocle_layout(area: RECT, n: usize, outer: i32) -> Vec<RECT> {
         return Vec::new();
     }
     vec![rect; n]
+}
+
+/// Below this shared scale mosaic is no longer "your sizes": it falls back to
+/// grid_layout.
+const MOSAIC_MIN_SCALE: f64 = 0.5;
+/// Up to this many windows every contiguous row split is tried (2^(n-1));
+/// above it, only even splits.
+const MOSAIC_SEARCH: usize = 12;
+/// A mosaic window is at most this share of the inner box on either axis,
+/// shape kept, so wallpaper always frames it: under a tiling WM an app's
+/// "own" size is often its last tile (full height) or maximised.
+pub(crate) const MOSAIC_MAX: f64 = 0.8;
+
+/// `(w, h)` fitted inside MOSAIC_MAX of an inner box `ww` x `hh`, shape kept,
+/// never grown; each axis at least MIN_TILE (or the cap, if smaller) before
+/// and after, so a sliver-shaped size cannot fit down to nothing.
+pub(crate) fn mosaic_fit(w: f64, h: f64, ww: f64, hh: f64) -> (f64, f64) {
+    let (cw, ch) = (ww * MOSAIC_MAX, hh * MOSAIC_MAX);
+    let floor = |v: f64, cap: f64| v.max((MIN_TILE as f64).min(cap));
+    let (w, h) = (w.max(MIN_TILE as f64), h.max(MIN_TILE as f64));
+    let f = (cw / w).min(ch / h).min(1.0);
+    (floor(w * f, cw), floor(h * f, ch))
+}
+
+/// Mosaic layout (#27), after GNOME's mosaic mockups and MosaicWM: each
+/// window keeps its natural size `sizes[i]` (px, capped by mosaic_fit), in
+/// rows of tiled order, each row centred and the block centred on the area.
+/// Rows hug the middle: rows above it sit on their band's foot, rows below
+/// hang from its top, and the middle row (or a lone row) is centred. Gaps
+/// between windows in a row and between bands are `inner`; with two rows
+/// every window touches the one seam. When they don't fit, every window
+/// shrinks by one shared scale, with the row breaks that shrink least;
+/// never grown. Then the most compact cluster wins (closest window centres),
+/// then rows of even width with the widest in the middle. Below
+/// MOSAIC_MIN_SCALE (or with no valid split) it is grid_layout, so every
+/// window still gets a real on-screen rect.
+pub(crate) fn mosaic_layout(area: RECT, sizes: &[(i32, i32)], outer: i32, inner: i32) -> Vec<RECT> {
+    let n = sizes.len();
+    let (iw, ih) = (
+        area.right - area.left - 2 * outer,
+        area.bottom - area.top - 2 * outer,
+    );
+    if n == 0 || iw <= 0 || ih <= 0 {
+        return Vec::new();
+    }
+    let (ww, hh) = (iw as f64, ih as f64);
+    let gi = inner.max(0);
+    let g = gi as f64;
+    let fit: Vec<(f64, f64)> = sizes
+        .iter()
+        .map(|&(w, h)| mosaic_fit(w as f64, h as f64, ww, hh))
+        .collect();
+    let sum_w = |row: &[(f64, f64)]| row.iter().map(|r| r.0).sum::<f64>();
+    let gaps = |m: usize| g * (m - 1) as f64;
+    let tallest = |row: &[(f64, f64)]| row.iter().map(|r| r.1).fold(0.0, f64::max);
+    let sigma = |rows: &[usize]| -> Option<f64> {
+        let mut s = f64::INFINITY;
+        let (mut start, mut tall) = (0, 0.0);
+        for &m in rows {
+            let row = &fit[start..start + m];
+            start += m;
+            let avail = ww - gaps(m);
+            if avail <= 0.0 {
+                return None;
+            }
+            s = s.min(avail / sum_w(row));
+            tall += tallest(row);
+        }
+        let avail = hh - gaps(rows.len());
+        (avail > 0.0).then(|| s.min(avail / tall))
+    };
+    let place = |rows: &[usize], s: f64, out: &mut Vec<RECT>| {
+        out.clear();
+        let px = |v: f64| ((s * v + 1e-6).floor() as i32).max(1);
+        let band = |row: &[(f64, f64)]| row.iter().map(|r| px(r.1)).max().unwrap_or(1);
+        let mut start = 0;
+        let mut block = gi * (rows.len() as i32 - 1);
+        for &m in rows {
+            block += band(&fit[start..start + m]);
+            start += m;
+        }
+        let (mut y, mut start) = (area.top + outer + (ih - block).div_euclid(2), 0);
+        for (k, &m) in rows.iter().enumerate() {
+            let row = &fit[start..start + m];
+            start += m;
+            let b = band(row);
+            let width = row.iter().map(|r| px(r.0)).sum::<i32>() + gi * (m as i32 - 1);
+            let mut x = area.left + outer + (iw - width).div_euclid(2);
+            for &(w, h) in row {
+                let (w, h) = (px(w), px(h));
+                let top = match (2 * k + 1).cmp(&rows.len()) {
+                    std::cmp::Ordering::Less => y + b - h,
+                    std::cmp::Ordering::Greater => y,
+                    std::cmp::Ordering::Equal => y + (b - h) / 2,
+                };
+                out.push(RECT {
+                    left: x,
+                    top,
+                    right: x + w,
+                    bottom: top + h,
+                });
+                x += w + gi;
+            }
+            y += b + gi;
+        }
+    };
+    let q = |x: f64, k: f64| (x * k).round() as i64;
+    let mut buf = Vec::with_capacity(n);
+    let mut best: Option<(f64, [i64; 4], Vec<usize>)> = None;
+    let mut consider = |rows: &[usize]| {
+        let Some(s) = sigma(rows) else {
+            return;
+        };
+        let shrink = q(-s.min(1.0), 1e4);
+        if best.as_ref().is_some_and(|b| shrink > b.1[0]) {
+            return;
+        }
+        place(rows, s.min(1.0), &mut buf);
+        let cx = |r: &RECT| (r.left + r.right) as f64 / (2.0 * ww);
+        let cy = |r: &RECT| (r.top + r.bottom) as f64 / (2.0 * hh);
+        let range = |c: &dyn Fn(&RECT) -> f64| {
+            let (lo, hi) = buf
+                .iter()
+                .map(c)
+                .fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            hi - lo
+        };
+        let floor = q(range(&cx).max(range(&cy)), 20.0);
+        if best
+            .as_ref()
+            .is_some_and(|b| shrink == b.1[0] && floor > b.1[1])
+        {
+            return;
+        }
+        let mut spread2 = 0.0f64;
+        for (i, a) in buf.iter().enumerate() {
+            for b in &buf[i + 1..] {
+                let (dx, dy) = (cx(a) - cx(b), cy(a) - cy(b));
+                spread2 = spread2.max(dx * dx + dy * dy);
+            }
+        }
+        let spread = spread2.sqrt();
+        let centre_row = (rows.len() - 1) as f64 / 2.0;
+        let (mut start, mut widest, mut total, mut off) = (0, 0.0f64, 0.0, 0.0);
+        for (k, &m) in rows.iter().enumerate() {
+            let w = sum_w(&fit[start..start + m]) + gaps(m);
+            start += m;
+            widest = widest.max(w);
+            total += w;
+            off += (k as f64 - centre_row).abs() * w;
+        }
+        let mut start = 0;
+        let mut uneven = 0.0;
+        for &m in rows {
+            uneven += ((widest - sum_w(&fit[start..start + m]) - gaps(m)) / widest).powi(2);
+            start += m;
+        }
+        let key = [
+            shrink,
+            q(spread, 20.0),
+            q(uneven, 1e3),
+            q(off / (total * centre_row.max(1.0)), 1e3),
+        ];
+        let better = best
+            .as_ref()
+            .is_none_or(|(_, bk, br)| key.cmp(bk).then(br.as_slice().cmp(rows)).is_lt());
+        if better {
+            best = Some((s, key, rows.to_vec()));
+        }
+    };
+    let mut rows = Vec::with_capacity(n);
+    if n <= MOSAIC_SEARCH {
+        for mask in 0..1u32 << (n - 1) {
+            rows.clear();
+            let mut len = 0;
+            for i in 0..n {
+                len += 1;
+                if i == n - 1 || mask >> i & 1 == 1 {
+                    rows.push(len);
+                    len = 0;
+                }
+            }
+            consider(&rows);
+        }
+    } else {
+        for r in 1..=n {
+            rows.clear();
+            rows.extend((0..r).map(|k| n / r + usize::from(k < n % r)));
+            consider(&rows);
+        }
+    }
+    let Some((s, _, rows)) = best.filter(|b| b.0.min(1.0) >= MOSAIC_MIN_SCALE) else {
+        return grid_layout(area, n, outer, inner);
+    };
+    let mut out = Vec::with_capacity(n);
+    place(&rows, s.min(1.0), &mut out);
+    let inside = |c: &RECT| {
+        c.left >= area.left + outer
+            && c.top >= area.top + outer
+            && c.right <= area.right - outer
+            && c.bottom <= area.bottom - outer
+    };
+    if out.iter().all(inside) {
+        out
+    } else {
+        grid_layout(area, n, outer, inner)
+    }
+}
+
+/// A mosaic pick or insert must gain more than this share of the inner
+/// box's shorter side over staying (or appending).
+const MOSAIC_MARGIN: f64 = 0.02;
+
+fn mosaic_margin(area: RECT, outer: i32) -> f64 {
+    let iw = area.right - area.left - 2 * outer;
+    let ih = area.bottom - area.top - 2 * outer;
+    iw.min(ih).max(0) as f64 * MOSAIC_MARGIN
+}
+
+/// Mosaic drop / Alt+S target (#27): the index `j` whose swap with `k` puts
+/// window k's slot nearest `c` (doubled coordinates); `k` = stay.
+pub(crate) fn mosaic_pick(
+    area: RECT,
+    sizes: &[(i32, i32)],
+    outer: i32,
+    inner: i32,
+    k: usize,
+    c: (i32, i32),
+) -> usize {
+    let n = sizes.len();
+    if k >= n {
+        return k;
+    }
+    let grid = grid_layout(area, n, outer, inner);
+    let dist = |r: &RECT| {
+        let (dx, dy) = (r.left + r.right - c.0, r.top + r.bottom - c.1);
+        (dx as f64).hypot(dy as f64) / 2.0
+    };
+    let home = mosaic_layout(area, sizes, outer, inner);
+    let Some(home_d) = home.get(k).map(dist) else {
+        return k;
+    };
+    let home_grid = home == grid;
+    let mut s = sizes.to_vec();
+    let mut best: Option<(f64, usize)> = None;
+    for j in (0..n).filter(|&j| j != k) {
+        s.swap(k, j);
+        let rects = mosaic_layout(area, &s, outer, inner);
+        s.swap(k, j);
+        if !home_grid && rects == grid {
+            continue;
+        }
+        let Some(d) = rects.get(j).map(dist) else {
+            continue;
+        };
+        let better = best.is_none_or(|(bd, bj)| {
+            d.total_cmp(&bd)
+                .then(j.abs_diff(k).cmp(&bj.abs_diff(k)))
+                .is_lt()
+        });
+        if better {
+            best = Some((d, j));
+        }
+    }
+    match best {
+        Some((d, j)) if d < home_d - mosaic_margin(area, outer) => j,
+        _ => k,
+    }
+}
+
+/// Where a new window of size `new` joins the tiled `sizes` of a mosaic (#27):
+/// keeps the most weight nearest the middle, never falling back to the grid
+/// while appending does not.
+pub(crate) fn mosaic_insert(
+    area: RECT,
+    sizes: &[(i32, i32)],
+    new: (i32, i32),
+    outer: i32,
+    inner: i32,
+) -> usize {
+    let n = sizes.len();
+    let grid = grid_layout(area, n + 1, outer, inner);
+    let (cx, cy) = (area.left + area.right, area.top + area.bottom);
+    let mut s = sizes.to_vec();
+    let mut cost = |i: usize| {
+        s.insert(i, new);
+        let rects = mosaic_layout(area, &s, outer, inner);
+        s.remove(i);
+        let (mut moment, mut mass) = (0.0, 0.0);
+        for r in &rects {
+            let m = ((r.right - r.left) as f64) * ((r.bottom - r.top) as f64);
+            let (dx, dy) = (
+                (r.left + r.right - cx) as f64,
+                (r.top + r.bottom - cy) as f64,
+            );
+            moment += m * dx.hypot(dy) / 2.0;
+            mass += m;
+        }
+        (moment / mass.max(1.0), rects == grid)
+    };
+    let (append, append_grid) = cost(n);
+    let mut best = (append, n);
+    for i in (0..n).rev() {
+        let (c, g) = cost(i);
+        if c < best.0 && (append_grid || !g) {
+            best = (c, i);
+        }
+    }
+    if best.0 < append - mosaic_margin(area, outer) {
+        best.1
+    } else {
+        n
+    }
+}
+
+/// A mosaic window's new natural size after a drag (#27): `nat` scaled per
+/// axis by the dropped size `got` over its slot `slot`, each axis at least
+/// MIN_TILE.
+pub(crate) fn mosaic_resized(nat: (i32, i32), slot: RECT, got: RECT) -> (i32, i32) {
+    let axis = |n: i32, s: i32, g: i32| {
+        ((n as f64 * g as f64 / s.max(1) as f64).round() as i32).max(MIN_TILE)
+    };
+    (
+        axis(nat.0, slot.right - slot.left, got.right - got.left),
+        axis(nat.1, slot.bottom - slot.top, got.bottom - got.top),
+    )
+}
+
+/// The area and the one outer gap to tile `area` with per-edge outer gaps
+/// `g` (top, right, bottom, left; #34): each edge inset by its gap above the
+/// smallest, which every layout then keeps as its uniform `outer`.
+pub(crate) fn edge_inset(area: RECT, g: [i32; 4]) -> (RECT, i32) {
+    let base = g.into_iter().min().unwrap_or(0);
+    let [t, r, b, l] = g.map(|e| e - base);
+    let inset = RECT {
+        left: area.left + l,
+        top: area.top + t,
+        right: area.right - r,
+        bottom: area.bottom - b,
+    };
+    (inset, base)
 }
 
 /// Update `splits` so the dwindle window at tiled index `idx` matches the size
@@ -384,14 +744,26 @@ pub(crate) fn strip_spans(view_w: i32, widths: &[f32], outer: i32, inner: i32) -
         .collect()
 }
 
-/// Keeps the view on the strip: a strip that fits is left-aligned, a longer
-/// one never shows empty space past either end.
-pub(crate) fn clamp_offset(view_w: i32, spans: &[(i32, i32)], outer: i32, offset: i32) -> i32 {
-    let total = spans.last().map_or(0, |s| s.1 + outer);
-    if total <= view_w {
-        0
-    } else {
+/// Keeps the view on the strip: a longer strip never shows empty space past
+/// either end; a strip that fits sits centred when `centre` is true
+/// (horizontal strips), else start-aligned; an empty one is at 0.
+pub(crate) fn clamp_offset(
+    view_w: i32,
+    spans: &[(i32, i32)],
+    outer: i32,
+    offset: i32,
+    centre: bool,
+) -> i32 {
+    let Some(last) = spans.last() else {
+        return 0;
+    };
+    let total = last.1 + outer;
+    if total > view_w {
         offset.clamp(0, total - view_w)
+    } else if centre {
+        -(view_w - total) / 2
+    } else {
+        0
     }
 }
 
@@ -403,10 +775,11 @@ pub(crate) fn scroll_to_show(
     focus: usize,
     offset: i32,
     mode: Center,
+    centre: bool,
 ) -> i32 {
     // Judged from what is on screen: the stored offset can be past the end
     // of a strip that shrank, and only the layout clamps it.
-    let offset = clamp_offset(view_w, spans, outer, offset);
+    let offset = clamp_offset(view_w, spans, outer, offset, centre);
     let Some(&(a, b)) = spans.get(focus) else {
         return offset;
     };
@@ -429,7 +802,7 @@ pub(crate) fn scroll_to_show(
     // Clamped in every mode, `Always` included: centring the first or last
     // column would otherwise show empty space past the strip end. Niri allows
     // that; we chose a full view over exact centring.
-    clamp_offset(view_w, spans, outer, want)
+    clamp_offset(view_w, spans, outer, want, centre)
 }
 
 /// Screen rects for every tile of the strip at `offset` (may be off-screen).
@@ -961,17 +1334,22 @@ mod tests {
     }
 
     #[test]
-    fn clamp_offset_left_aligns_short_strips_and_bounds_long_ones() {
+    fn clamp_offset_centres_or_left_aligns_short_strips_and_bounds_long_ones() {
         let short = strip_spans(1000, &[0.25, 0.25], 10, 10);
-        assert_eq!(clamp_offset(1000, &short, 10, 300), 0);
-        assert_eq!(clamp_offset(1000, &short, 10, -50), 0);
-        assert_eq!(clamp_offset(1000, &[], 10, 300), 0);
+        assert_eq!(clamp_offset(1000, &short, 10, 300, false), 0);
+        assert_eq!(clamp_offset(1000, &short, 10, -50, false), 0);
+        let total = short.last().unwrap().1 + 10;
+        assert_eq!(
+            clamp_offset(1000, &short, 10, 300, true),
+            -(1000 - total) / 2
+        );
+        assert_eq!(clamp_offset(1000, &[], 10, 300, true), 0);
         // Five halves: spans end at 2475, so the strip is 2485 wide.
         let long = strip_spans(1000, &[0.5; 5], 10, 10);
         assert_eq!(long[4], (1990, 2475));
-        assert_eq!(clamp_offset(1000, &long, 10, -50), 0);
-        assert_eq!(clamp_offset(1000, &long, 10, 700), 700);
-        assert_eq!(clamp_offset(1000, &long, 10, 99_999), 1485);
+        assert_eq!(clamp_offset(1000, &long, 10, -50, true), 0);
+        assert_eq!(clamp_offset(1000, &long, 10, 700, true), 700);
+        assert_eq!(clamp_offset(1000, &long, 10, 99_999, true), 1485);
     }
 
     #[test]
@@ -979,7 +1357,7 @@ mod tests {
         // view 1000, outer/inner 10: halves are 485 px, spans (10,495)
         // (505,990) (1000,1485) (1495,1980) (1990,2475); max offset 1485.
         let s = strip_spans(1000, &[0.5; 5], 10, 10);
-        let show = |focus, offset, mode| scroll_to_show(1000, &s, 10, focus, offset, mode);
+        let show = |focus, offset, mode| scroll_to_show(1000, &s, 10, focus, offset, mode, true);
 
         // Never: minimal scroll, nothing if already fully visible.
         assert_eq!(show(1, 0, Center::Never), 0);
@@ -999,13 +1377,19 @@ mod tests {
 
         // Out of range focus only clamps.
         assert_eq!(show(9, 99_999, Center::Never), 1485);
-        assert_eq!(scroll_to_show(1000, &[], 10, 0, 300, Center::Always), 0);
+        assert_eq!(
+            scroll_to_show(1000, &[], 10, 0, 300, Center::Always, true),
+            0
+        );
 
         // A stale offset past the end (the strip shrank) is judged as the
         // clamped view on screen: a column shown there stays put.
         assert_eq!(show(3, 99_999, Center::OnOverflow), 1485);
         let thirds = strip_spans(1000, &[0.3; 5], 0, 0);
-        assert_eq!(scroll_to_show(1000, &thirds, 0, 2, 800, Center::Never), 500);
+        assert_eq!(
+            scroll_to_show(1000, &thirds, 0, 2, 800, Center::Never, true),
+            500
+        );
     }
 
     #[test]
@@ -1014,8 +1398,16 @@ mod tests {
         let s = strip_spans(1000, &[0.5, 1.6, 0.5], 10, 10);
         assert_eq!(s[1], (505, 2079));
         for mode in [Center::Never, Center::Always, Center::OnOverflow] {
-            assert_eq!(scroll_to_show(1000, &s, 10, 1, 0, mode), 495, "{mode:?}");
-            assert_eq!(scroll_to_show(1000, &s, 10, 1, 1500, mode), 495, "{mode:?}");
+            assert_eq!(
+                scroll_to_show(1000, &s, 10, 1, 0, mode, true),
+                495,
+                "{mode:?}"
+            );
+            assert_eq!(
+                scroll_to_show(1000, &s, 10, 1, 1500, mode, true),
+                495,
+                "{mode:?}"
+            );
         }
     }
 
@@ -1027,7 +1419,7 @@ mod tests {
         assert_eq!(s[1].1 + 10, 1000);
         for mode in [Center::Never, Center::Always, Center::OnOverflow] {
             for (focus, offset) in [(0, 0), (1, 0), (1, 300), (0, -40)] {
-                assert_eq!(scroll_to_show(1000, &s, 10, focus, offset, mode), 0);
+                assert_eq!(scroll_to_show(1000, &s, 10, focus, offset, mode, true), 0);
             }
         }
         // A 1.0 column is exactly view - 2*outer, so it takes the normal path
@@ -1035,8 +1427,16 @@ mod tests {
         let s = strip_spans(1000, &[1.0, 1.0], 10, 10);
         assert_eq!(s, vec![(10, 990), (1000, 1980)]);
         for mode in [Center::Never, Center::Always, Center::OnOverflow] {
-            assert_eq!(scroll_to_show(1000, &s, 10, 1, 0, mode), 990, "{mode:?}");
-            assert_eq!(scroll_to_show(1000, &s, 10, 0, 990, mode), 0, "{mode:?}");
+            assert_eq!(
+                scroll_to_show(1000, &s, 10, 1, 0, mode, true),
+                990,
+                "{mode:?}"
+            );
+            assert_eq!(
+                scroll_to_show(1000, &s, 10, 0, 990, mode, true),
+                0,
+                "{mode:?}"
+            );
         }
         // Edge-sharing neighbours: one beside own only matters on that side.
         let own = r(0, 0, 1920, 1080);
@@ -1303,5 +1703,78 @@ mod tests {
         // Above every preset (a dragged width) wraps too.
         assert_eq!(next_preset(&p, 1.2), 0.333);
         assert_eq!(next_preset(&[], 0.42), 0.42);
+    }
+
+    #[test]
+    fn rows_stack_full_width_top_to_bottom() {
+        let v = rows_layout(r(0, 0, 1080, 1920), 3, 8, 8);
+        assert_eq!(
+            v,
+            [
+                r(8, 8, 1072, 637),
+                r(8, 645, 1072, 1274),
+                r(8, 1282, 1072, 1912)
+            ]
+        );
+        assert_eq!(
+            rows_layout(r(0, 0, 1080, 1920), 1, 8, 8),
+            [r(8, 8, 1072, 1912)]
+        );
+        assert!(rows_layout(r(0, 0, 1080, 1920), 0, 8, 8).is_empty());
+    }
+
+    #[test]
+    fn grid_stacks_on_inner_box_when_cells_fall_under_one_px() {
+        let v = columns_layout(r(0, 0, 20, 100), 5, 8, 8);
+        assert_eq!(v, vec![r(8, 8, 12, 92); 5]);
+    }
+
+    #[test]
+    fn edge_inset_keeps_the_smallest_gap_as_outer() {
+        let area = r(0, 0, 1920, 1080);
+        assert_eq!(edge_inset(area, [8; 4]), (area, 8));
+        let (inset, outer) = edge_inset(area, [8, 8, 60, 8]);
+        assert_eq!(
+            (inset.left, inset.top, inset.right, inset.bottom, outer),
+            (0, 0, 1920, 1028, 8)
+        );
+    }
+
+    #[test]
+    fn mosaic_centres_keeps_sizes_picks_and_falls_back_to_grid() {
+        let area = r(0, 0, 1920, 1080);
+        // Single window stays at its natural size (below 80% cap), centred.
+        let one = mosaic_layout(area, &[(800, 600)], 8, 8);
+        assert_eq!(one.len(), 1);
+        assert_eq!(
+            (one[0].right - one[0].left, one[0].bottom - one[0].top),
+            (800, 600)
+        );
+        assert_eq!((one[0].left + one[0].right) / 2, 960);
+        assert_eq!((one[0].top + one[0].bottom) / 2, 540);
+        // Oversize window caps at 80% of inner box, aspect kept.
+        let big = mosaic_layout(area, &[(3000, 1500)], 8, 8);
+        assert!(big[0].right - big[0].left <= ((1920 - 16) as f64 * MOSAIC_MAX).ceil() as i32);
+        assert!(big[0].bottom - big[0].top <= ((1080 - 16) as f64 * MOSAIC_MAX).ceil() as i32);
+        // Many huge windows fall back to grid cleanly with valid non-overlapping rects.
+        let many = mosaic_layout(area, &[(1600, 1000); 13], 8, 8);
+        assert_eq!(many, grid_layout(area, 13, 8, 8));
+        // mosaic_insert puts a big window near the middle.
+        let idx = mosaic_insert(area, &[(500, 400), (500, 400)], (1000, 700), 8, 8);
+        assert!(idx <= 2);
+        // mosaic_pick stays home when dropped at its own centre.
+        let sizes = [(1000, 700), (500, 400), (500, 400)];
+        let home = mosaic_layout(area, &sizes, 8, 8);
+        let c0 = (home[0].left + home[0].right, home[0].top + home[0].bottom);
+        assert_eq!(mosaic_pick(area, &sizes, 8, 8, 0, c0), 0);
+        // mosaic_resized scales proportionally and clamps to MIN_TILE.
+        assert_eq!(
+            mosaic_resized((800, 600), r(0, 0, 400, 300), r(0, 0, 500, 300)),
+            (1000, 600)
+        );
+        assert_eq!(
+            mosaic_resized((800, 600), r(0, 0, 400, 300), r(0, 0, 1, 1)),
+            (MIN_TILE, MIN_TILE)
+        );
     }
 }

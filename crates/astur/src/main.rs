@@ -31,9 +31,10 @@ mod yasb;
 use astur_config as config;
 use config::{config_path, load_config, Config, HotkeyDef, WindowRule};
 use layout::{
-    clamp_offset, classify, col_width, columns_layout, dwindle_layout, grid_layout, master_stack,
-    monocle_layout, next_preset, park_spot, resize_dwindle, scroll_to_show, split_ratio,
-    strip_layout, strip_spans, Center, StripCol, StripOut, Vis,
+    clamp_offset, classify, col_width, columns_layout, dwindle_layout, edge_inset, grid_layout,
+    master_stack, monocle_layout, mosaic_fit, mosaic_insert, mosaic_layout, mosaic_pick,
+    mosaic_resized, next_preset, park_spot, resize_dwindle, rows_layout, scroll_to_show,
+    split_ratio, strip_layout, strip_spans, Center, StripCol, StripOut, Vis, MOSAIC_MAX,
 };
 
 use windows::core::{w, PCWSTR};
@@ -825,6 +826,44 @@ const DRAG_FRAME_TIME: std::time::Duration = std::time::Duration::from_micros(8_
 const DRAG_RETRY_TIME: std::time::Duration = std::time::Duration::from_millis(100);
 static RETILE_AFTER_DRAG: AtomicBool = AtomicBool::new(false);
 static NATIVE_DRAG: AtomicIsize = AtomicIsize::new(0);
+// The window a native drag started on and its GetWindowRect size then (w <<
+// 32 | h), set at MOVESIZESTART: a mosaic drop tells a title-bar move from a
+// resize by it, not by the slot (an app can refuse a slot narrower than its
+// minimum size). Taken once by that window's DragResized.
+static NATIVE_DRAG_FROM: AtomicIsize = AtomicIsize::new(0);
+static NATIVE_DRAG_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// MOVESIZESTART: note `h`'s size. Not for a maximised window: Windows
+/// restores it during the drag, so its start size says nothing about a
+/// resize (the slot comparison decides).
+unsafe fn native_drag_start(h: isize) {
+    let mut r = RECT::default();
+    let ok = !IsZoomed(hwnd_from(h)).as_bool() && GetWindowRect(hwnd_from(h), &mut r).is_ok();
+    let size = (((r.right - r.left) as u32 as u64) << 32) | (r.bottom - r.top) as u32 as u64;
+    NATIVE_DRAG_SIZE.store(size, Ordering::Relaxed);
+    NATIVE_DRAG_FROM.store(if ok { h } else { 0 }, Ordering::Release);
+}
+
+/// The size native_drag_start noted for `h`, taken once.
+fn native_drag_start_size(h: isize) -> Option<(i32, i32)> {
+    NATIVE_DRAG_FROM
+        .compare_exchange(h, 0, Ordering::Acquire, Ordering::Relaxed)
+        .ok()?;
+    let v = NATIVE_DRAG_SIZE.load(Ordering::Relaxed);
+    Some(((v >> 32) as i32, v as i32))
+}
+
+/// Whether a mosaic drop resized its window rather than moved it: more than
+/// RESIZE_SLOP_PX apart on either axis.
+fn mosaic_drop_resized(
+    start: Option<(i32, i32)>,
+    end: (i32, i32),
+    slot: (i32, i32),
+    got: (i32, i32),
+) -> bool {
+    let (a, b) = start.map_or((slot, got), |s| (s, end));
+    (a.0 - b.0).abs() > RESIZE_SLOP_PX || (a.1 - b.1).abs() > RESIZE_SLOP_PX
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct DragFrame {
@@ -1895,6 +1934,8 @@ fn bind_cmd(action: config::Action, arg: u16) -> Option<Cmd> {
         A::MoveUp => Cmd::MoveGeo(Dir::Up),
         A::MoveRight => Cmd::MoveGeo(Dir::Right),
         A::MoveDown => Cmd::MoveGeo(Dir::Down),
+        A::NextLayout => Cmd::CycleLayout(1),
+        A::PreviousLayout => Cmd::CycleLayout(-1),
         A::SwitchWorkspace => Cmd::Switch(arg as usize),
         A::MoveToWorkspace => Cmd::MoveToWs(arg as usize),
         A::SwitchMonitorWorkspace => Cmd::SwitchLocal(arg as usize),
@@ -3003,15 +3044,18 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         let delta = if msg == WM_MOUSEHWHEEL { raw } else { -raw };
         let mut acc = SCROLL_WHEEL_ACC.load(Ordering::Relaxed);
         let mut latch = SCROLL_WHEEL_LATCH.load(Ordering::Relaxed);
+        let mut stepped = SCROLL_WHEEL_STEPPED.load(Ordering::Relaxed);
         let steps = scroll_wheel_steps(
             &mut acc,
             &mut latch,
+            &mut stepped,
             SCROLL_WHEEL_T.load(Ordering::Relaxed),
             info.time,
             delta,
         );
         SCROLL_WHEEL_ACC.store(acc, Ordering::Relaxed);
         SCROLL_WHEEL_LATCH.store(latch, Ordering::Relaxed);
+        SCROLL_WHEEL_STEPPED.store(stepped, Ordering::Relaxed);
         SCROLL_WHEEL_T.store(info.time, Ordering::Relaxed);
         mask_main();
         if steps != 0 {
@@ -3348,6 +3392,9 @@ enum Cmd {
     },
     Extra(usize), // compiled extra-hotkey index; strings stay off the hook path
     SetLayout(String),
+    /// Alt+Y / Alt+Shift+Y: this workspace's next (> 0) / previous layout.
+    /// Not SetLayout("next"): that String would allocate on the hook path.
+    CycleLayout(i8),
     ToggleScratchpad,
     /// Config changed; apply live. true = full (an explicit reload redoes
     /// everything), false = only the groups that differ from mgr.cfg.
@@ -3444,6 +3491,7 @@ impl Cmd {
             Cmd::BarAction { .. } => "BarAction",
             Cmd::Extra(_) => "Extra",
             Cmd::SetLayout(_) => "SetLayout",
+            Cmd::CycleLayout(_) => "CycleLayout",
             Cmd::ToggleScratchpad => "ToggleScratchpad",
             Cmd::Reload(..) => "Reload",
             Cmd::BarRefresh => "BarRefresh",
@@ -3786,11 +3834,15 @@ static SCROLLMON_B: [AtomicI32; MAX_SCROLLMONS] = [const { AtomicI32::new(0) }; 
 // hook timestamp of the last Alt+wheel event. Mouse-hook thread only.
 static SCROLL_WHEEL_ACC: AtomicI32 = AtomicI32::new(0);
 static SCROLL_WHEEL_T: AtomicU32 = AtomicU32::new(0);
-// Direction of the swipe that already stepped (scroll_wheel_steps), 0 = none.
+// Direction of the swipe that already stepped (scroll_wheel_steps), 0 = none,
+// and the hook timestamp of its last step.
 static SCROLL_WHEEL_LATCH: AtomicI32 = AtomicI32::new(0);
+static SCROLL_WHEEL_STEPPED: AtomicU32 = AtomicU32::new(0);
 /// A pause this long between Alt+wheel events starts a fresh count, so the
 /// leftover of one touchpad swipe never counts towards the next.
 const SCROLL_WHEEL_GAP_MS: u32 = 300;
+/// Minimum interval between consecutive steps of one continuous touchpad swipe.
+const SCROLL_SWIPE_STEP_MS: u32 = 150;
 
 /// Publish the scrolling monitors' full rects for the mouse hook. A no-op
 /// when they did not change, which is nearly always. While they change the
@@ -3836,28 +3888,42 @@ fn scrollmon_at(pt: POINT) -> bool {
 /// Whole columns in one Alt+wheel event (`delta` > 0 = right), carrying
 /// partial deltas in `acc` like the bar's wheel_steps. `last` and `now` are
 /// hook timestamps (ms, wrapping): a pause over SCROLL_WHEEL_GAP_MS drops the
-/// carried remainder first. A notched wheel steps per notch; a swipe (partial
-/// deltas: a touchpad, a smooth wheel) steps one column, then `latch` (the
-/// direction it stepped, 0 = none) swallows the rest of it until a pause or a
-/// reversal. Pure, so the hook's arithmetic is testable.
-fn scroll_wheel_steps(acc: &mut i32, latch: &mut i32, last: u32, now: u32, delta: i32) -> i32 {
+/// carried remainder first. A notched wheel steps per notch (a whole 120
+/// inside a running swipe waits like the rest). A swipe (partial deltas: a
+/// touchpad, a smooth wheel) steps one column per 120 of delta (a step's
+/// remainder carries), at most once per SCROLL_SWIPE_STEP_MS: `latch` is the
+/// direction it last stepped (0 = none) at `stepped`, and while that cools
+/// down at most one more step waits in `acc`. A pause or a reversal clears it.
+fn scroll_wheel_steps(
+    acc: &mut i32,
+    latch: &mut i32,
+    stepped: &mut u32,
+    last: u32,
+    now: u32,
+    delta: i32,
+) -> i32 {
     if now.wrapping_sub(last) > SCROLL_WHEEL_GAP_MS {
         *acc = 0;
         *latch = 0;
     }
-    if *latch != 0 {
-        if delta.signum() == *latch {
-            return 0;
-        }
+    if delta.signum() != *latch {
         *latch = 0; // a reversal; wheel_steps drops the remainder
     }
     let steps = wheel_steps(acc, delta);
-    if steps != 0 && delta % 120 != 0 {
-        *acc = 0;
-        *latch = steps.signum();
-        return steps.signum();
+    if steps == 0 || (delta % 120 == 0 && *latch == 0) {
+        return steps;
     }
-    steps
+    if *latch != 0 && now.wrapping_sub(*stepped) < SCROLL_SWIPE_STEP_MS {
+        *acc = steps.signum() * 120;
+        return 0;
+    }
+    // One column per event: a second whole step waits like the cooldown's.
+    if steps.abs() > 1 {
+        *acc += steps.signum() * 120;
+    }
+    *latch = steps.signum();
+    *stepped = now;
+    steps.signum()
 }
 
 /// Fold the Alt+wheel scrolls queued right behind `c` into it: a flick
@@ -4712,6 +4778,9 @@ struct Workspace {
     // the layout, the splits and the strip are untouched. Runtime state only,
     // never saved: a restart comes back with the layout's own geometry.
     maximized: bool,
+    // Runtime layout override (Cmd::SetLayout / Cmd::CycleLayout, #28);
+    // None = what the config gives. Cleared on config reload.
+    layout: Option<&'static str>,
 }
 
 impl Workspace {
@@ -4723,6 +4792,7 @@ impl Workspace {
             splits: Vec::new(),
             strip: Strip::default(),
             maximized: false,
+            layout: None,
         }
     }
 
@@ -4850,14 +4920,34 @@ impl Workspace {
         let Some(ni) = step(ci, dir, cols.len()) else {
             return false;
         };
-        // Already adjacent in `windows`: sharing the neighbour's id is the
-        // whole move.
+        // Move `h` right next to the target column in `windows` too, so an
+        // untiled (minimised, floating) window between them cannot split the
+        // stack when it comes back; then share the neighbour's id.
+        self.windows.retain(|&w| w != h);
+        let edge = if dir < 0 {
+            *cols[ni].last().unwrap()
+        } else {
+            cols[ni][0]
+        };
+        let p = self.windows.iter().position(|&w| w == edge).unwrap_or(0);
+        self.windows.insert(if dir < 0 { p + 1 } else { p }, h);
         let id = self.strip.col_id(cols[ni][0]);
         self.strip.col_of.insert(h, id);
         for w in cols[ni].iter().chain([&h]) {
             self.strip.weights.remove(w);
         }
         true
+    }
+
+    /// One "move column" step (Alt+Shift+Left/Right, Shift+A/D, Shift+wheel,
+    /// IPC): `h`'s column swaps with its neighbour, or with
+    /// `scroll_move = stack` (`stack`) `h` alone walks via consume_or_expel.
+    fn move_step(&mut self, tiled: &[isize], h: isize, dir: i32, stack: bool) -> bool {
+        if stack {
+            self.consume_or_expel(tiled, h, dir)
+        } else {
+            self.move_column(tiled, h, dir)
+        }
     }
 
     /// Swap `h`'s column with its neighbour on the `dir` side.
@@ -5239,10 +5329,21 @@ fn strip_rects(
     tiled: &[isize],
     focused: isize,
     area: RECT,
+    outer: i32,
     cfg: &Config,
     tab_h: i32,
 ) -> Vec<RECT> {
-    strip_out(strip, tiled, focused, area, cfg, tab_h).tiles
+    strip_out(strip, tiled, focused, area, outer, cfg, tab_h).tiles
+}
+
+/// Swap windows `a` and `b` in `windows` by position; nothing when either is
+/// missing.
+fn swap_windows(windows: &mut [isize], a: isize, b: isize) {
+    let ia = windows.iter().position(|&w| w == a);
+    let ib = windows.iter().position(|&w| w == b);
+    if let (Some(ia), Some(ib)) = (ia, ib) {
+        windows.swap(ia, ib);
+    }
 }
 
 /// strip_rects with the tab-bar rects too (layout::StripOut), so the tab
@@ -5252,25 +5353,28 @@ fn strip_out(
     tiled: &[isize],
     focused: isize,
     area: RECT,
+    outer: i32,
     cfg: &Config,
     tab_h: i32,
 ) -> StripOut {
     let scs = strip.strip_cols(&strip.columns(tiled), focused, cfg.scroll_default_width);
     let view_w = area.right - area.left;
     let widths: Vec<f32> = scs.iter().map(|c| c.width).collect();
-    let spans = strip_spans(view_w, &widths, cfg.outer_gap, cfg.inner_gap);
-    let offset = clamp_offset(view_w, &spans, cfg.outer_gap, strip.offset);
-    strip_layout(area, &scs, offset, cfg.outer_gap, cfg.inner_gap, tab_h)
+    let spans = strip_spans(view_w, &widths, outer, cfg.inner_gap);
+    // A horizontal strip that fits sits centred.
+    let offset = clamp_offset(view_w, &spans, outer, strip.offset, true);
+    strip_layout(area, &scs, offset, outer, cfg.inner_gap, tab_h)
 }
 
 /// The offset that shows the column holding `focused`, per `mode`
-/// (ensure_visible passes `scroll_center`, Alt+C Center::Always; pure). None
+/// (ensure_visible passes `scroll_center`, Alt+X Center::Always; pure). None
 /// when `focused` is not in the strip.
 fn strip_show_offset(
     strip: &Strip,
     tiled: &[isize],
     focused: isize,
     view_w: i32,
+    outer: i32,
     cfg: &Config,
     mode: Center,
 ) -> Option<i32> {
@@ -5281,14 +5385,15 @@ fn strip_show_offset(
         .iter()
         .map(|c| c.width)
         .collect();
-    let spans = strip_spans(view_w, &widths, cfg.outer_gap, cfg.inner_gap);
+    let spans = strip_spans(view_w, &widths, outer, cfg.inner_gap);
     Some(scroll_to_show(
         view_w,
         &spans,
-        cfg.outer_gap,
+        outer,
         ci,
         strip.offset,
         mode,
+        true,
     ))
 }
 
@@ -5309,21 +5414,45 @@ fn column_target(from: Option<usize>, n: i32, len: usize) -> Option<usize> {
     (Some(to) != from).then_some(to)
 }
 
-/// The scrolling drop zone of an Alt+left-drag released at `pt`
-/// On window `t` (rect `r`): the left quarter is
-/// a new column before it, the right quarter one after it, the middle its own
-/// column right under it. On no window: None (stay put) inside the dragged
-/// window's own slot `own`, since a drag that went nowhere must not reorder;
-/// elsewhere a new column at the strip end on that side of `view`, the work
-/// area. ponytail: a drop in the gap between two columns also goes to an end;
-/// make it "between" if that ever bites.
+/// The scrolling drop zone of an Alt+left-drag released at `pt`.
+/// On window `t` (rect `r`): the left quarter is a new column before it, the
+/// right quarter one after it, the middle its own column right under it. On no
+/// window: None (stay put) inside the dragged window's own slot `own`, since a
+/// drag that went nowhere must not reorder; between the outermost of the
+/// strip's `tiles` on `view` (a gap), the nearest of them by x (then y) under
+/// the same quarter rule (an inactive tab in `hidden` loses ties); elsewhere a
+/// new column at the strip end on that side of the tiles (or of `view`).
 fn drop_zone(
     pt: POINT,
     target: Option<(isize, RECT)>,
     own: Option<RECT>,
     view: RECT,
+    tiles: &[(isize, RECT)],
+    hidden: &[isize],
 ) -> Option<DropAt> {
-    if let Some((t, r)) = target {
+    let inside = |o: RECT| pt.x >= o.left && pt.x < o.right && pt.y >= o.top && pt.y < o.bottom;
+    if target.is_none() && own.is_some_and(inside) {
+        return None;
+    }
+    let shown = tiles
+        .iter()
+        .filter(|(_, r)| r.left < view.right && r.right > view.left);
+    let lo = shown.clone().map(|(_, r)| r.left).min().unwrap_or(i32::MAX);
+    let hi = shown
+        .clone()
+        .map(|(_, r)| r.right)
+        .max()
+        .unwrap_or(i32::MIN);
+    let dist = |r: &RECT| (r.left - pt.x).max(pt.x - r.right + 1).max(0);
+    let gap = (lo <= pt.x && pt.x < hi)
+        .then(|| {
+            let dy = |r: &RECT| (r.top - pt.y).max(pt.y - r.bottom + 1).max(0);
+            shown
+                .min_by_key(|(t, r)| (dist(r), r.top > pt.y, dy(r), hidden.contains(t)))
+                .copied()
+        })
+        .flatten();
+    if let Some((t, r)) = target.or(gap) {
         let q = (r.right - r.left) / 4;
         return Some(if pt.x < r.left + q {
             DropAt::Before(t)
@@ -5333,11 +5462,12 @@ fn drop_zone(
             DropAt::Below(t)
         });
     }
-    let inside = |o: RECT| pt.x >= o.left && pt.x < o.right && pt.y >= o.top && pt.y < o.bottom;
-    if own.is_some_and(inside) {
-        return None;
-    }
-    Some(if pt.x < (view.left + view.right) / 2 {
+    let mid = if lo < hi {
+        lo
+    } else {
+        (view.left + view.right) / 2
+    };
+    Some(if pt.x < mid {
         DropAt::First
     } else {
         DropAt::Last
@@ -5468,6 +5598,11 @@ struct Manager {
     // HMONITOR a launched terminal/browser should land on (the cursor's monitor at
     // launch time); consumed by the next Add. 0 = none.
     pending_launch_mon: isize,
+    /// Each window's mosaic natural size (#27), visible frame in DIPs: the
+    /// size it opened at (natural_note) or was last given (drag, Alt+Z/C,
+    /// unfloat). Pruned on destroy (Cmd::Remove), kept across a close-to-tray
+    /// hide.
+    natural: HashMap<isize, (i32, i32)>,
 }
 
 impl Manager {
@@ -5602,10 +5737,28 @@ impl Manager {
         self.base_layout_at(mi, wi)
     }
 
-    /// The layout the config asks for, ignoring a maximized workspace: what the
-    /// bar shows. The maximize toggle is temporary, so the bar keeps naming the
-    /// workspace's own layout and marks the toggle separately.
+    /// Where tiles go on monitor `mi` and the uniform outer gap every layout
+    /// keeps there: work_area with `mi`'s per-edge outer gaps folded in.
+    fn tile_area(&self, mi: usize) -> (RECT, i32) {
+        edge_inset(
+            self.monitors[mi].work_area,
+            self.cfg.outer_gaps_for_monitor(mi),
+        )
+    }
+
+    /// The layout the workspace owns, ignoring a maximized workspace: what the
+    /// bar shows. A runtime layout switch (Cmd::SetLayout / Cmd::CycleLayout)
+    /// beats the config file until the next reload; otherwise workspace_layouts
+    /// beats monitor_layouts / layout.
     fn base_layout_at(&self, mi: usize, wi: usize) -> &str {
+        if let Some(l) = self
+            .monitors
+            .get(mi)
+            .and_then(|m| m.workspaces.get(wi))
+            .and_then(|ws| ws.layout)
+        {
+            return l;
+        }
         let global = self.ml_to_global(mi, wi);
         self.cfg
             .layout_for_workspace(global)
@@ -7068,7 +7221,8 @@ unsafe fn ipc_dispatch(line: &str) -> String {
         "toggle_tiling" => push_cmd(Cmd::ToggleTiling),
         "toggle_float" => push_cmd(Cmd::ToggleFloat),
         "close" => push_cmd(Cmd::CloseFocused),
-        "layout" if config::LAYOUTS.contains(&argument.as_str()) => {
+        "promote_master" => push_cmd(Cmd::PromoteMaster),
+        "layout" if config::layout_step("", &argument).is_some() => {
             push_cmd(Cmd::SetLayout(argument));
         }
         "scratchpad" => push_cmd(Cmd::ToggleScratchpad),
@@ -7105,7 +7259,7 @@ unsafe fn ipc_dispatch(line: &str) -> String {
             );
         }
         "help" => {
-            return "ok switch move focus_next focus_prev toggle_tiling toggle_float close layout scratchpad terminal browser launcher system_menu reload launch status focus_column_left focus_column_right move_column_left move_column_right cycle_width cycle_height center_column consume_left consume_right toggle_tabbed maximize_column first_column last_column\n".to_string();
+            return "ok switch move focus_next focus_prev toggle_tiling toggle_float close promote_master layout scratchpad terminal browser launcher system_menu reload launch status focus_column_left focus_column_right move_column_left move_column_right cycle_width cycle_height center_column consume_left consume_right toggle_tabbed maximize_column first_column last_column\n".to_string();
         }
         // The scrolling actions, the same list as extra_hotkeys.
         other => match scroll_action(other) {
@@ -7369,6 +7523,13 @@ fn clamp_into(r: RECT, area: RECT) -> RECT {
     }
 }
 
+/// Less than half of `r`'s area lies on `m`.
+fn mostly_outside(r: &RECT, m: &RECT) -> bool {
+    let w = (r.right.min(m.right) - r.left.max(m.left)).max(0) as i64;
+    let h = (r.bottom.min(m.bottom) - r.top.max(m.top)).max(0) as i64;
+    2 * w * h < (r.right - r.left) as i64 * (r.bottom - r.top) as i64
+}
+
 /// GetMonitorInfoW of the monitor nearest `r`.
 unsafe fn nearest_monitor_info(r: &RECT) -> Option<MONITORINFO> {
     let mut mi = MONITORINFO {
@@ -7457,8 +7618,14 @@ unsafe fn unpark_window(h: isize, sent: Option<RECT>, reveal: bool) -> bool {
     if GetWindowRect(hwnd, &mut live).is_err() {
         return false;
     }
+    // A strip sliver Astur placed mostly off its monitor comes fully on screen
+    // too: every caller is a path where nothing places the window any more
+    // (quit, floating workspace, tiling off, float, untrack). Only a rect Astur
+    // sent, so a window the user put half off screen stays put.
+    let sliver =
+        |r: &RECT| nearest_monitor_info(r).is_some_and(|mi| mostly_outside(r, &mi.rcMonitor));
     let from = match sent {
-        Some(s) if off(&s) => s,
+        Some(s) if off(&s) || sliver(&s) => s,
         _ if off(&live) => live,
         _ => return false,
     };
@@ -8167,14 +8334,12 @@ fn park_rect(r: RECT, own: RECT, all: &[RECT]) -> RECT {
 /// Model only: the caller retiles. A no-op off scrolling monitors and when
 /// the focus is not in the strip (floating, minimised, none).
 unsafe fn ensure_visible(mgr: &mut Manager, mi: usize, wi: usize) {
-    if !mgr.is_scrolling(mi, wi) {
+    if !mgr.is_scrolling(mi, wi) || mi >= mgr.monitors.len() {
         return;
     }
-    let Some(mon) = mgr.monitors.get_mut(mi) else {
-        return;
-    };
-    let view_w = mon.work_area.right - mon.work_area.left;
-    let Some(ws) = mon.workspaces.get_mut(wi) else {
+    let (area, outer) = mgr.tile_area(mi);
+    let view_w = area.right - area.left;
+    let Some(ws) = mgr.monitors[mi].workspaces.get_mut(wi) else {
         return;
     };
     let mode = center_mode(&mgr.cfg.scroll_center);
@@ -8183,6 +8348,7 @@ unsafe fn ensure_visible(mgr: &mut Manager, mi: usize, wi: usize) {
         &tiled_windows(ws),
         ws.focused,
         view_w,
+        outer,
         &mgr.cfg,
         mode,
     ) {
@@ -8217,37 +8383,151 @@ unsafe fn workspace_layout(mgr: &Manager, mi: usize, wi: usize) -> Vec<(isize, R
     if n == 0 {
         return Vec::new();
     }
+    let (area, outer) = mgr.tile_area(mi);
+    let inner = mgr.cfg.inner_gap;
     let rects = match mgr.layout_at(mi, wi) {
-        "master" => master_stack(
-            mon.work_area,
-            n,
-            mgr.cfg.master_ratio,
-            mgr.cfg.outer_gap,
-            mgr.cfg.inner_gap,
-        ),
-        "columns" => columns_layout(mon.work_area, n, mgr.cfg.outer_gap, mgr.cfg.inner_gap),
-        "grid" => grid_layout(mon.work_area, n, mgr.cfg.outer_gap, mgr.cfg.inner_gap),
-        "monocle" => monocle_layout(mon.work_area, n, mgr.cfg.outer_gap),
+        "master" => master_stack(area, n, mgr.cfg.master_ratio, outer, inner),
+        "columns" => columns_layout(area, n, outer, inner),
+        "rows" => rows_layout(area, n, outer, inner),
+        "grid" => grid_layout(area, n, outer, inner),
+        "monocle" => monocle_layout(area, n, outer),
+        "mosaic" => mosaic_layout(area, &mosaic_sizes(mgr, mi, &tiled), outer, inner),
+        "floating" => Vec::new(),
         "scrolling" => strip_rects(
             &ws.strip,
             &tiled,
             ws.focused,
-            mon.work_area,
+            area,
+            outer,
             &mgr.cfg,
             dpi_px(mgr.cfg.tab_bar_height, monitor_dpi(mon.hmon)),
         ),
-        _ => dwindle_layout(
-            mon.work_area,
-            n,
-            mgr.cfg.outer_gap,
-            mgr.cfg.inner_gap,
-            &ws.splits,
-        ),
+        _ => dwindle_layout(area, n, outer, inner, &ws.splits),
     };
     if rects.len() < n {
         return Vec::new();
     }
     tiled.into_iter().zip(rects).collect()
+}
+
+/// The mosaic sizes of `tiled` on monitor `mi`: what workspace_layout lays
+/// out, shared so a drop's prediction cannot drift from the retile.
+unsafe fn mosaic_sizes(mgr: &Manager, mi: usize, tiled: &[isize]) -> Vec<(i32, i32)> {
+    tiled.iter().map(|&h| natural_px(mgr, mi, h)).collect()
+}
+
+/// The tiled window `h` should swap with so its mosaic slot lands nearest `c`
+/// (doubled coordinates, layout::mosaic_pick) on monitor `mi`'s active
+/// workspace; None = stay.
+unsafe fn mosaic_target(mgr: &Manager, mi: usize, h: isize, c: (i32, i32)) -> Option<isize> {
+    let mon = mgr.monitors.get(mi)?;
+    let tiled = tiled_windows(mon.workspaces.get(mon.active)?);
+    let k = tiled.iter().position(|&w| w == h)?;
+    let (area, outer) = mgr.tile_area(mi);
+    let sizes = mosaic_sizes(mgr, mi, &tiled);
+    let j = mosaic_pick(area, &sizes, outer, mgr.cfg.inner_gap, k, c);
+    (j != k).then(|| tiled.get(j).copied()).flatten()
+}
+
+/// `h`'s mosaic natural size (#27) in px at monitor `mi`'s DPI, capped by
+/// layout::mosaic_fit like the layout; half the tile area's inner box when it
+/// has none.
+unsafe fn natural_px(mgr: &Manager, mi: usize, h: isize) -> (i32, i32) {
+    let mon = &mgr.monitors[mi];
+    let (a, outer) = mgr.tile_area(mi);
+    let (ww, bh) = (a.right - a.left - 2 * outer, a.bottom - a.top - 2 * outer);
+    match mgr.natural.get(&h) {
+        Some(&(w, hh)) => {
+            let dpi = monitor_dpi(mon.hmon);
+            let (w, hh) = (dpi_px(w, dpi) as f64, dpi_px(hh, dpi) as f64);
+            let (w, hh) = mosaic_fit(w, hh, ww.max(1) as f64, bh.max(1) as f64);
+            (w.round() as i32, hh.round() as i32)
+        }
+        None => (ww / 2, bh / 2),
+    }
+}
+
+/// Store px size `px` on monitor `mi` as `h`'s natural size, in DIPs, each
+/// axis clamped to the cap mosaic_layout applies on its own.
+unsafe fn natural_store(mgr: &mut Manager, mi: usize, h: isize, px: (i32, i32)) {
+    let (a, outer) = mgr.tile_area(mi);
+    let cap = |v: i32, len: i32| (v.max(1) as f64).min(len.max(1) as f64 * MOSAIC_MAX);
+    let w = cap(px.0, a.right - a.left - 2 * outer);
+    let hh = cap(px.1, a.bottom - a.top - 2 * outer);
+    let dpi = monitor_dpi(mgr.monitors[mi].hmon) as f64;
+    let d = |v: f64| (v * DPI_BASE as f64 / dpi).round() as i32;
+    mgr.natural.insert(h, (d(w), d(hh)));
+}
+
+/// The size `h` shows at, in DIPs, as its mosaic natural size (#27): a
+/// maximised or minimised window's restored size, else its visible frame.
+unsafe fn natural_dips(h: isize) -> Option<(i32, i32)> {
+    let hwnd = hwnd_from(h);
+    let r = if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        let mut wp = WINDOWPLACEMENT {
+            length: core::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        GetWindowPlacement(hwnd, &mut wp).ok()?;
+        wp.rcNormalPosition
+    } else {
+        match frame_bounds(hwnd) {
+            Some(r) => r,
+            None => {
+                let mut r = RECT::default();
+                GetWindowRect(hwnd, &mut r).ok()?;
+                r
+            }
+        }
+    };
+    let dpi = monitor_dpi(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize) as i32;
+    let d = |v: i32| v * DPI_BASE as i32 / dpi;
+    Some((d(r.right - r.left), d(r.bottom - r.top)))
+}
+
+/// Record `h`'s natural size unless it has one: at adoption, on every layout,
+/// so a later switch to mosaic gets the app's own size, not a tile.
+unsafe fn natural_note(mgr: &mut Manager, h: isize) {
+    if let std::collections::hash_map::Entry::Vacant(e) = mgr.natural.entry(h) {
+        if let Some(s) = natural_dips(h) {
+            e.insert(s);
+        }
+    }
+}
+
+/// A `floating` workspace (#28) places nothing, so a window a strip parked or
+/// left as a sliver there would stay off screen: bring each back, and centre
+/// any window still showing on another monitor onto this work area.
+unsafe fn unpark_floating(mgr: &Manager, mi: usize, wi: usize) {
+    if mgr.layout_at(mi, wi) != "floating" {
+        return;
+    }
+    let Some(mon) = mgr.monitors.get(mi) else {
+        return;
+    };
+    let Some(ws) = mon.workspaces.get(wi) else {
+        return;
+    };
+    for &h in &ws.windows {
+        unpark_tracked(h);
+        let hwnd = hwnd_from(h);
+        let mut r = RECT::default();
+        if IsIconic(hwnd).as_bool()
+            || IsZoomed(hwnd).as_bool()
+            || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize == mon.hmon
+            || GetWindowRect(hwnd, &mut r).is_err()
+        {
+            continue;
+        }
+        let wa = mon.work_area;
+        let w = (r.right - r.left).min(wa.right - wa.left);
+        let hh = (r.bottom - r.top).min(wa.bottom - wa.top);
+        let (x, y) = (
+            wa.left + (wa.right - wa.left - w) / 2,
+            wa.top + (wa.bottom - wa.top - hh) / 2,
+        );
+        commit_rect(h, x, y, w, hh);
+    }
 }
 
 /// Tile a single monitor's active workspace on that monitor's work area,
@@ -8296,6 +8576,7 @@ unsafe fn retile_monitor_opts(mgr: &Manager, mi: usize, force_instant: bool) {
     let wi = mon.active;
     let rects = workspace_layout(mgr, mi, wi);
     if rects.is_empty() {
+        unpark_floating(mgr, mi, wi);
         cancel_glide();
         return;
     }
@@ -8616,14 +8897,8 @@ unsafe fn motion_extras(
             let tiled = tiled_windows(ws);
             let cols = ws.strip.columns(&tiled);
             let tab_h = dpi_px(mgr.cfg.tab_bar_height, dpi);
-            let out = strip_out(
-                &ws.strip,
-                &tiled,
-                ws.focused,
-                mon.work_area,
-                &mgr.cfg,
-                tab_h,
-            );
+            let (area, outer) = mgr.tile_area(mi);
+            let out = strip_out(&ws.strip, &tiled, ws.focused, area, outer, &mgr.cfg, tab_h);
             let slots = tab_bar_slots(&ws.strip, &cols, ws.focused, &out, map);
             (cols, slots)
         } else {
@@ -8733,6 +9008,7 @@ unsafe fn place_active_instant(mgr: &Manager, mi: usize) {
         return;
     }
     let wi = mgr.monitors.get(mi).map(|m| m.active).unwrap_or(0);
+    unpark_floating(mgr, mi, wi);
     let rects = workspace_layout(mgr, mi, wi);
     // A scrolling workspace's parked windows land parked again.
     let map = PlaceMap::new(mgr, mi, wi);
@@ -9581,6 +9857,7 @@ unsafe fn assign_existing_windows(mgr: &mut Manager) {
     }
     matched.sort_by_key(|m| (m.0, m.1, m.2));
     for (mi, wi, _order, h, floating_rect) in matched {
+        natural_note(mgr, h);
         let ws = &mut mgr.monitors[mi].workspaces[wi];
         if ws.windows.contains(&h) {
             continue;
@@ -9603,6 +9880,7 @@ unsafe fn assign_existing_windows(mgr: &mut Manager) {
         }
     }
     for h in fresh {
+        natural_note(mgr, h);
         let hwnd = hwnd_from(h);
         let rule = match_window_rule(hwnd);
         let (mi, wi) = rule_target(mgr, hwnd, rule, 0);
@@ -10962,14 +11240,47 @@ fn drawn_alpha(alpha: u8, dim: u8) -> u8 {
 
 /// Eased progress of a segment at linear time `t`. A motion's first segment
 /// eases in and out (no first-frame leap from a standing start); a re-aimed
-/// one is already moving, so it starts at speed with ease-out cubic (an
-/// ease-in there would stall the windows mid-flight on every key repeat).
-fn motion_ease(t: f64, reaimed: bool) -> f64 {
+/// one carries the speed the items had (`v0`, reaim_slope): a cubic Hermite
+/// from 0 at slope v0 to 1 at rest. v0 in 0..=3 keeps it monotonic.
+fn motion_ease(t: f64, v0: Option<f64>) -> f64 {
     let t = t.clamp(0.0, 1.0);
-    if reaimed {
-        ease_out_cubic(t)
+    match v0 {
+        None => ease_in_out_cubic(t),
+        Some(v) => v * t * (1.0 - t) * (1.0 - t) + t * t * (3.0 - 2.0 * t),
+    }
+}
+
+/// d(motion_ease)/dt: the eased speed at `t`, per segment duration; 0 past
+/// the end.
+fn motion_slope(t: f64, v0: Option<f64>) -> f64 {
+    if !(0.0..1.0).contains(&t) {
+        return 0.0;
+    }
+    match v0 {
+        None if t < 0.5 => 12.0 * t * t,
+        None => 12.0 * (1.0 - t) * (1.0 - t),
+        Some(v) => (1.0 - t) * (v * (1.0 - 3.0 * t) + 6.0 * t),
+    }
+}
+
+/// The start slope (motion_ease's v0) of a re-aimed segment, fitted to each
+/// moving item's current edge speed as a share of its remaining distance.
+fn reaim_slope(s: f64, pairs: &[(MotionItem, MotionItem)]) -> f64 {
+    let edges = |r: RECT| [r.left, r.top, r.right, r.bottom].map(f64::from);
+    let (mut num, mut den) = (0.0, 0.0);
+    for (old, new) in pairs.iter().filter(|p| p.1.kind == MotionKind::Move) {
+        let s = if old.kind == MotionKind::Move { s } else { 0.0 };
+        let speed = edges(old.to).into_iter().zip(edges(old.from));
+        let left = edges(new.to).into_iter().zip(edges(new.from));
+        for ((ot, of), (nt, nf)) in speed.zip(left) {
+            num += (ot - of) * s * (nt - nf);
+            den += (nt - nf) * (nt - nf);
+        }
+    }
+    if den > 0.0 {
+        (num / den).clamp(0.0, 3.0)
     } else {
-        ease_in_out_cubic(t)
+        0.0
     }
 }
 
@@ -11616,7 +11927,8 @@ unsafe fn motion_reaim(
     items: &mut Vec<LiveItem>,
     next: &[MotionItem],
     cold: &mut [(isize, Option<ColdBmp>)],
-) -> bool {
+    slope: f64,
+) -> Option<f64> {
     let cur: Vec<MotionItem> = items
         .iter()
         .filter(|it| it.live())
@@ -11629,11 +11941,16 @@ unsafe fn motion_reaim(
         .map(|n| reaim_keep(&cur, n))
         .collect();
     if !reaim_changes(&cur, &next) {
-        return false;
+        return None;
     }
+    let mut pairs = Vec::new();
     for it in items.iter_mut().filter(|it| it.live()) {
         match next.iter().find(|n| n.hwnd == it.seg.hwnd) {
-            Some(n) => it.seg = retarget_item(it.at, it.alpha, it.dim, n),
+            Some(n) => {
+                let seg = retarget_item(it.at, it.alpha, it.dim, n);
+                pairs.push((it.seg, seg));
+                it.seg = seg;
+            }
             None => it.retire(), // closed, minimised or moved away
         }
     }
@@ -11642,7 +11959,7 @@ unsafe fn motion_reaim(
             items.push(l);
         }
     }
-    true
+    Some(reaim_slope(slope, &pairs))
 }
 
 /// Composite one motion: wallpaper crop + drawn shadows (and cold windows'
@@ -11787,7 +12104,8 @@ unsafe fn run_window_glide(mut req: GlideReq, wpc: &mut WpCache) {
     // be uncovered half done, a manager stuck on a hung app must not hold it.
     let hold = std::time::Duration::from_millis(req.dur_ms.max(1) + GLIDE_HOLD_MS);
     let mut start = Instant::now();
-    let mut reaimed = false;
+    // The running segment's start slope: None = the first (motion_ease).
+    let mut v0: Option<f64> = None;
     let mut reaims = 0u32;
     let mut msg = MSG::default();
     // An item dropped out after the last compose: its shadow must go.
@@ -11805,9 +12123,21 @@ unsafe fn run_window_glide(mut req: GlideReq, wpc: &mut WpCache) {
         let mut dirty = std::mem::take(&mut stale);
         // Snapshots the re-aim does not use are freed with `next`, here.
         if let Some(mut next) = motion_take_retarget(generation) {
-            if motion_reaim(overlay, area, &mut items, &next.items, &mut next.cold) {
+            let t = start.elapsed().as_secs_f64() * 1000.0 / dur;
+            // Position and slope at the same t: step to now first, so the
+            // new segment neither starts a frame back nor repeats a frame.
+            dirty |= motion_step(&mut items, motion_ease(t, v0));
+            let slope = motion_slope(t, v0);
+            if let Some(v) = motion_reaim(
+                overlay,
+                area,
+                &mut items,
+                &next.items,
+                &mut next.cold,
+                slope,
+            ) {
                 start = Instant::now();
-                reaimed = true;
+                v0 = Some(v);
                 reaims += 1;
                 dirty = true;
             }
@@ -11818,7 +12148,7 @@ unsafe fn run_window_glide(mut req: GlideReq, wpc: &mut WpCache) {
         }
         let t = start.elapsed().as_secs_f64() * 1000.0 / dur;
         let tf = probe.on().then(Instant::now);
-        dirty |= motion_step(&mut items, motion_ease(t, reaimed));
+        dirty |= motion_step(&mut items, motion_ease(t, v0));
         // An unchanged picture (frame 0 again, Static-only items, a settled
         // tail) is not composed and blitted again.
         if dirty {
@@ -11920,11 +12250,13 @@ struct ColdBmp {
 /// Requests and snapshots. `want` is in request order; the worker shoots its
 /// first and leaves it there until stored, so nothing is queued twice. A
 /// stored None = the shot failed (hung, gone, GDI): not retried until the
-/// entry is evicted.
+/// entry is evicted. `epoch` counts clears, so a shot taken before one is
+/// never stored after it (even when the window was asked for again).
 #[derive(Default)]
 struct ColdCache {
     want: Vec<isize>,
     snaps: Vec<(isize, Option<ColdBmp>)>, // oldest first, at most COLD_MAX
+    epoch: u32,
 }
 
 /// Snapshots kept at most, oldest dropped first. Requests only cover tiles
@@ -11940,6 +12272,7 @@ const COLD_BUSY_POLL_MS: u64 = 25;
 static COLD: Mutex<ColdCache> = Mutex::new(ColdCache {
     want: Vec::new(),
     snaps: Vec::new(),
+    epoch: 0,
 });
 static COLD_CV: Condvar = Condvar::new();
 
@@ -11953,12 +12286,11 @@ impl ColdCache {
         true
     }
 
-    /// Store the worker's shot of `h` if it is still wanted (an eviction
-    /// meanwhile cancelled it). Returns what leaves the cache, for the caller
-    /// to drop after the lock: an entry replaced or pushed out by COLD_MAX,
-    /// or the unwanted shot itself.
-    fn store(&mut self, h: isize, shot: Option<ColdBmp>) -> Vec<ColdBmp> {
-        if !self.want.contains(&h) {
+    /// Store the worker's shot of `h`, taken in `epoch`, if it is still wanted
+    /// and no clear came between. Returns what leaves the cache, for the caller
+    /// to drop after the lock.
+    fn store(&mut self, h: isize, epoch: u32, shot: Option<ColdBmp>) -> Vec<ColdBmp> {
+        if epoch != self.epoch || !self.want.contains(&h) {
             return shot.into_iter().collect();
         }
         let mut dead = self.forget(h);
@@ -11967,6 +12299,19 @@ impl ColdCache {
             dead.extend(self.snaps.remove(0).1);
         }
         dead
+    }
+
+    /// Empty the cache into the returned one (to drop after the lock) and
+    /// start a new epoch.
+    fn clear(&mut self) -> ColdCache {
+        let epoch = self.epoch.wrapping_add(1);
+        std::mem::replace(
+            self,
+            ColdCache {
+                epoch,
+                ..Default::default()
+            },
+        )
     }
 
     /// Hand `h`'s snapshot over; it leaves the cache. A failed entry stays,
@@ -12029,7 +12374,7 @@ fn cold_take(cold: &[isize]) -> Vec<(isize, Option<ColdBmp>)> {
 /// discarded when it comes back; the next command's cold_request asks again
 /// for whatever is still cold.
 fn cold_clear() {
-    let old = std::mem::take(&mut *COLD.lock().unwrap());
+    let old = COLD.lock().unwrap().clear();
     drop(old); // freed after the lock is released
 }
 
@@ -12223,8 +12568,12 @@ fn cold_worker() {
             std::thread::sleep(std::time::Duration::from_millis(COLD_BUSY_POLL_MS));
         }
         // Read after the wait: an eviction meanwhile may have cancelled it.
-        let Some(h) = COLD.lock().unwrap().want.first().copied() else {
-            continue;
+        let (h, epoch) = {
+            let c = COLD.lock().unwrap();
+            let Some(&h) = c.want.first() else {
+                continue;
+            };
+            (h, c.epoch)
         };
         let t = Instant::now();
         let shot = unsafe { cold_shoot(h) };
@@ -12234,7 +12583,7 @@ fn cold_worker() {
                 .map_or("failed".to_string(), |s| format!("{}x{}", s.w, s.h)),
             t.elapsed().as_millis()
         );
-        let dead = COLD.lock().unwrap().store(h, shot);
+        let dead = COLD.lock().unwrap().store(h, epoch, shot);
         drop(dead); // freed after the lock is released
     }
 }
@@ -13588,6 +13937,11 @@ unsafe fn run_action(mgr: &mut Manager, action: &str, argument: &str) {
             .and_then(|n| n.checked_sub(1))
             .map(Cmd::MoveToWs),
         "layout" => Some(Cmd::SetLayout(argument.to_string())),
+        // The focused monitor's next / previous workspace, as the bar wheel.
+        "workspace_next" | "workspace_prev" => mgr
+            .monitors
+            .get(mgr.focused_mon)
+            .map(|m| Cmd::BarCycle(m.hmon, if action == "workspace_next" { 1 } else { -1 })),
         other => scroll_action(other),
     };
     if let Some(cmd) = core {
@@ -13669,49 +14023,48 @@ unsafe fn run_bar_action(mgr: &mut Manager, hmon: isize, wgt: u8, button: u8, su
         // The clicked bar's monitor, leaving focused_mon alone: the bar is
         // NOACTIVATE, so the real focus never moved and the next hotkey must
         // still act on the window the user is typing in.
-        "next_layout" => {
+        "next_layout" | "previous_layout" => {
             if let Some(mi) = mgr.mon_by_hmon(hmon) {
-                let next = next_layout(&mgr.monitors[mi].layout);
-                set_monitor_layout(mgr, mi, next.to_string());
+                let step = if act == "next_layout" {
+                    "next"
+                } else {
+                    "previous"
+                };
+                set_workspace_layout(mgr, mi, step);
             }
         }
         other => run_action(mgr, other, &arg),
     }
 }
 
-/// Switch monitor `mi` to `layout` (ignored if unknown or `mi` is gone) and
-/// retile it. Takes the monitor rather than reading focused_mon so a bar
-/// click can change another screen's layout without moving the focus there.
-unsafe fn set_monitor_layout(mgr: &mut Manager, mi: usize, layout: String) {
-    if !config::LAYOUTS.contains(&layout.as_str()) || mi >= mgr.monitors.len() {
+/// Switch monitor `mi`'s ACTIVE workspace to `layout` (#28): a layout name,
+/// or `next` / `previous` from its current one (config::layout_step). Ignored
+/// if unknown or `mi` is gone. Retiles it. Takes the monitor rather than
+/// reading focused_mon so a bar click can change another screen's layout
+/// without moving the focus there.
+unsafe fn set_workspace_layout(mgr: &mut Manager, mi: usize, layout: &str) {
+    let Some(a) = mgr.monitors.get(mi).map(|m| m.active) else {
         return;
-    }
-    // Away from scrolling the new layout's tiles are all on screen, so the
-    // retile brings every parked window back; a hidden workspace's parked
-    // windows come back when it is next shown. Nothing is parked there to
-    // need a cold snapshot. Checks the ACTIVE workspace's effective layout (a
-    // `workspace_layouts` override counts, not just the monitor fallback).
-    let a = mgr.monitors[mi].active;
+    };
     // A layout change is the user leaving Alt+E's full-size view: drop it
     // first, so what they asked for is what they see (and so the layout keys
     // still visibly do something while maximized).
     if let Some(ws) = mgr.monitors[mi].workspaces.get_mut(a) {
         ws.maximized = false;
     }
-    let was_scrolling = mgr.is_scrolling(mi, a);
-    mgr.monitors[mi].layout = layout;
-    if was_scrolling && !mgr.is_scrolling(mi, a) {
+    let cur = mgr.base_layout_at(mi, a);
+    let Some(new) = config::layout_step(cur, layout) else {
+        return;
+    };
+    // Away from scrolling the new layout's tiles are all on screen, so the
+    // retile brings every parked window back. Nothing is parked there to
+    // need a cold snapshot.
+    if cur == "scrolling" && new != "scrolling" {
         cold_clear();
     }
+    mgr.monitors[mi].workspaces[a].layout = Some(new);
     ensure_visible(mgr, mi, a);
     retile_monitor(mgr, mi);
-}
-
-/// The layout after `cur` in config::LAYOUTS, wrapping (the first for an
-/// unknown one). Pure.
-fn next_layout(cur: &str) -> &'static str {
-    let i = config::LAYOUTS.iter().position(|l| *l == cur);
-    config::LAYOUTS[i.map_or(0, |i| (i + 1) % config::LAYOUTS.len())]
 }
 
 /// Repaint every bar (a value changed outside a snapshot: the mute state).
@@ -14322,7 +14675,27 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                         && !scratch
                         && GetForegroundWindow() != hwnd;
                     let prev_focus = mgr.monitors[mi].workspaces[wi].focused;
-                    mgr.insert_window(h, mi, wi, None, floating);
+                    natural_note(mgr, h);
+                    // Mosaic: where it keeps the biggest windows in the middle
+                    // (layout::mosaic_insert); other layouts append.
+                    let at = (!floating && mgr.layout_at(mi, wi) == "mosaic").then(|| {
+                        let ws = &mgr.monitors[mi].workspaces[wi];
+                        let tiled = tiled_windows(ws);
+                        let (area, outer) = mgr.tile_area(mi);
+                        let i = mosaic_insert(
+                            area,
+                            &mosaic_sizes(mgr, mi, &tiled),
+                            natural_px(mgr, mi, h),
+                            outer,
+                            mgr.cfg.inner_gap,
+                        );
+                        let idx = tiled
+                            .get(i)
+                            .and_then(|t| ws.windows.iter().position(|w| w == t))
+                            .unwrap_or(ws.windows.len());
+                        DropAt::Index(idx)
+                    });
+                    mgr.insert_window(h, mi, wi, at, floating);
                     // No layout ever places a float, so it would keep the
                     // rect the app chose. Centre every new one in the
                     // workspace it landed in (its rule's target or the
@@ -14332,7 +14705,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     }
                     if quiet && prev_focus != 0 {
                         mgr.monitors[mi].workspaces[wi].focused = prev_focus;
-                        if !floating && mgr.monitors[mi].layout == "scrolling" {
+                        if !floating && mgr.is_scrolling(mi, wi) {
                             ensure_visible(mgr, mi, wi);
                         }
                     }
@@ -14400,7 +14773,13 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 }
             }
         }
-        Cmd::Remove(h) => untrack_window(mgr, h),
+        Cmd::Remove(h) => {
+            untrack_window(mgr, h);
+            // Destroyed: a recycled HWND must not inherit its mosaic size.
+            // Only here, not in untrack_window: a close-to-tray hide keeps
+            // it, or the re-show would note the shrunk slot as natural.
+            mgr.natural.remove(&h);
+        }
         Cmd::RemoveHidden(h) => {
             // An app-driven hide (close-to-tray etc.), queued at event time. The
             // app may have shown the window again before this runs, and that
@@ -14571,9 +14950,13 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             button,
             sub,
         } => run_bar_action(mgr, hmon, wgt, button, sub),
-        // The focused monitor only: layouts are per monitor. The extra
+        // The focused monitor's active workspace only (#28). The extra
         // hotkey `layout` and the IPC verb both arrive here.
-        Cmd::SetLayout(layout) => set_monitor_layout(mgr, mgr.focused_mon, layout),
+        Cmd::SetLayout(layout) => set_workspace_layout(mgr, mgr.focused_mon, &layout),
+        Cmd::CycleLayout(d) => {
+            let step = if d > 0 { "next" } else { "previous" };
+            set_workspace_layout(mgr, mgr.focused_mon, step);
+        }
         Cmd::ToggleScratchpad => toggle_scratchpad(mgr),
         Cmd::ToggleTaskbar => request_taskbar_toggle(),
         Cmd::SwapWorkspaceAdjacent(dir) => swap_workspace_adjacent(mgr, dir),
@@ -14604,10 +14987,17 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             mgr.cfg = *cfg;
             // The file wins over runtime layout switches on EVERY reload, as
             // it did while the layout was global (the diff above saw the
-            // switch in mgr.cfg). Now the switch lives on the monitor, so the
-            // diff cannot see it: re-resolve, and re-tile if anything moved.
+            // switch in mgr.cfg). Drop every per-workspace runtime switch and
+            // re-resolve monitor layouts, re-tiling if anything moved.
             if resolve_layouts(&mut mgr.monitors, &mgr.cfg, &[]) {
                 g.wm = true;
+            }
+            for mi in 0..mgr.monitors.len() {
+                for wi in 0..mgr.monitors[mi].workspaces.len() {
+                    if let Some(l) = mgr.monitors[mi].workspaces[wi].layout.take() {
+                        g.wm |= l != mgr.base_layout_at(mi, wi);
+                    }
+                }
             }
             if g.wm || g.style || g.anim {
                 // Gaps/opacity may have changed — cached snapshots are now stale.
@@ -14693,6 +15083,28 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             }
             let mi = mgr.focused_mon;
             let a = mgr.monitors[mi].active;
+            if mgr.layout_at(mi, a) == "mosaic" {
+                // Mosaic has no master: the window goes to the slot nearest
+                // the middle (#27).
+                // Repeated until it stays (each step gains more than
+                // MOSAIC_MARGIN, so it ends): one press reaches the middle,
+                // a second does nothing.
+                let h = mgr.monitors[mi].workspaces[a].focused;
+                let (r, _) = mgr.tile_area(mi);
+                let mid = (r.left + r.right, r.top + r.bottom);
+                let mut moved = false;
+                for _ in 0..mgr.monitors[mi].workspaces[a].windows.len() {
+                    let Some(t) = mosaic_target(mgr, mi, h, mid) else {
+                        break;
+                    };
+                    swap_windows(&mut mgr.monitors[mi].workspaces[a].windows, h, t);
+                    moved = true;
+                }
+                if moved {
+                    retile_monitor(mgr, mi);
+                }
+                return;
+            }
             if let Some(idx) = focused_index(&mgr.monitors[mi].workspaces[a]) {
                 if idx != 0 {
                     mgr.monitors[mi].workspaces[a].windows.swap(0, idx);
@@ -14705,13 +15117,24 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 return;
             }
             let mi = mgr.focused_mon;
-            if mgr.monitors[mi].layout == "master" {
+            let a = mgr.monitors[mi].active;
+            let layout = mgr.layout_at(mi, a);
+            if layout == "master" {
                 // Master layout: one master width shared by every master monitor.
                 mgr.cfg.master_ratio = (mgr.cfg.master_ratio + delta).clamp(0.15, 0.85);
+            } else if layout == "mosaic" {
+                // Mosaic: the focused window's own natural size, x1.1 or /1.1.
+                let ws = &mgr.monitors[mi].workspaces[a];
+                let f = ws.focused;
+                if f != 0 && !ws.floating.contains(&f) {
+                    let k = if delta > 0.0 { 1.1 } else { 1.0 / 1.1 };
+                    let (w, h) = natural_px(mgr, mi, f);
+                    let s = |v: i32| ((v as f64 * k).round() as i32).max(32);
+                    natural_store(mgr, mi, f, (s(w), s(h)));
+                }
             } else {
                 // Dwindle: grow/shrink the focused window's own split so H/L do
                 // something useful here too (master_ratio is unused by dwindle).
-                let a = mgr.monitors[mi].active;
                 let ws = &mgr.monitors[mi].workspaces[a];
                 let tiled: Vec<isize> = ws
                     .windows
@@ -14965,6 +15388,10 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             let ws = &mut mgr.monitors[mi].workspaces[a];
             if let Some(p) = ws.floating.iter().position(|&x| x == h) {
                 ws.floating.remove(p);
+                // The size given while floating becomes its mosaic size.
+                if let Some(s) = natural_dips(h) {
+                    mgr.natural.insert(h, s);
+                }
             } else {
                 ws.floating.push(h);
                 // Floating windows are never placed: a parked tile would float
@@ -15053,6 +15480,23 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     let _ = ShowWindowAsync(hwnd_from(h), SW_RESTORE);
                 }
             }
+            // Raised (not activated: the click stays swallowed) so it passes
+            // over its neighbours instead of under them. Z-order only, so
+            // LAST_SENT is untouched.
+            if !IsHungAppWindow(hwnd_from(h)).as_bool() {
+                let _ = SetWindowPos(
+                    hwnd_from(h),
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    foreign_swp_flags(
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+                        ASYNC_WINDOW_POS.load(Ordering::Relaxed),
+                    ),
+                );
+            }
         }
         Cmd::DragMoved(h, x, y, r) => {
             // Preserve a DPI-driven size change while landing the release point.
@@ -15106,12 +15550,18 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             // the strip; None when it landed back in its own slot.
             let scrolling = mgr.is_scrolling(to_mi, mgr.monitors[to_mi].active);
             let zone = if scrolling {
+                let to_a = mgr.monitors[to_mi].active;
                 let own = (to_mi == from_mi)
                     .then(|| tile_slot(mgr, h))
                     .flatten()
                     .map(|(slot, _)| slot);
                 let on = target.map(|t| (t, window_rect_of(t)));
-                drop_zone(pt, on, own, mgr.monitors[to_mi].work_area)
+                let tiles: Vec<(isize, RECT)> = workspace_layout(mgr, to_mi, to_a)
+                    .into_iter()
+                    .filter(|&(w, _)| w != h)
+                    .collect();
+                let hidden = PlaceMap::new(mgr, to_mi, to_a).hidden;
+                drop_zone(pt, on, own, mgr.monitors[to_mi].work_area, &tiles, &hidden)
             } else {
                 None
             };
@@ -15141,14 +15591,17 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 mgr.focused_mon = from_mi;
                 retile_drop(mgr, from_mi);
             } else if to_mi == from_mi {
-                // Reorder within the same monitor: swap with the window dropped onto.
+                // Reorder within the same monitor: swap with the window dropped
+                // onto. Mosaic leaves wallpaper between windows, so there a drop
+                // anywhere swaps into the slot nearest the dropped window's
+                // centre (mosaic_target); the drop glide then moves everyone.
+                let target = if mgr.layout_at(from_mi, from_a) == "mosaic" {
+                    mosaic_target(mgr, from_mi, h, (r.left + r.right, r.top + r.bottom))
+                } else {
+                    target
+                };
                 if let Some(t) = target {
-                    let ws = &mut mgr.monitors[to_mi].workspaces[from_a];
-                    let ia = ws.windows.iter().position(|&w| w == h);
-                    let ib = ws.windows.iter().position(|&w| w == t);
-                    if let (Some(ia), Some(ib)) = (ia, ib) {
-                        ws.windows.swap(ia, ib);
-                    }
+                    swap_windows(&mut mgr.monitors[to_mi].workspaces[from_a].windows, h, t);
                 }
                 mgr.monitors[from_mi].workspaces[from_a].focused = h;
                 mgr.focused_mon = from_mi;
@@ -15181,6 +15634,13 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             focus_window(h);
         }
         Cmd::DragResized(h, rect) => {
+            // The user (or this drag) just placed it: the rect Astur last
+            // sent no longer describes it, so sliver restore must not pull it
+            // back there (tiled windows are re-placed below anyway). Keep it
+            // when an Aero-snap maximise ended the drag maximised.
+            if !IsZoomed(hwnd_from(h)).as_bool() {
+                last_sent_forget(h);
+            }
             // Tiled resize: apply its final slot once. Floating/unmanaged
             // windows keep the exact release rect; native drags already landed.
             if let Some(r) = rect {
@@ -15194,9 +15654,34 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             let Some((mi, wi)) = mgr.locate(h) else {
                 return;
             };
-            if mgr.monitors[mi].workspaces[wi].floating.contains(&h)
-                || wi != mgr.monitors[mi].active
-            {
+            // Hidden mid-switch: re-homing it would put a hidden window into
+            // a visible workspace (DragMoved's rule).
+            if wi != mgr.monitors[mi].active {
+                return;
+            }
+            let float = mgr.monitors[mi].workspaces[wi].floating.contains(&h);
+            // A native move of a float, or off a floating workspace, onto
+            // another monitor re-homes it there (B-06's rule, as Alt-drag),
+            // or the old monitor's next switch hides it and a floating
+            // workspace's retile centres it back (unpark_floating).
+            if rect.is_none() && (float || mgr.layout_at(mi, wi) == "floating") {
+                let to_mi = monitor_index_for_window(mgr, hwnd_from(h));
+                let to_a = mgr.monitors[to_mi].active;
+                if to_mi != mi && mgr.move_window(h, to_mi, to_a, None) {
+                    mgr.focused_mon = to_mi;
+                    retile_monitor_opts(mgr, mi, true);
+                    retile_drop(mgr, to_mi);
+                    return;
+                }
+            }
+            if float {
+                return;
+            }
+            // Ended maximised (an Aero-snap maximise by the title bar): not a
+            // resize. Its maximised rect would rewrite the master ratio, a
+            // dwindle split or a column width; just retile.
+            if IsZoomed(hwnd_from(h)).as_bool() {
+                retile_drop(mgr, mi);
                 return;
             }
             // Dragged to another size: a slot it keeps (a stack tile, a grid
@@ -15213,14 +15698,14 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     r
                 }
             };
-            let wa = mgr.monitors[mi].work_area;
+            let (wa, outer) = mgr.tile_area(mi);
             if mgr.is_scrolling(mi, wi) {
                 // A horizontal edge sets the column width, a vertical one the
                 // tile's share of its column.
                 if let Some((slot, _)) = tile_slot(mgr, h) {
                     let placed = adjust_for_border(hwnd_from(h), slot);
                     let (new_w, new_h) = strip_resize(r, placed, slot);
-                    let (outer, inner) = (mgr.cfg.outer_gap, mgr.cfg.inner_gap);
+                    let inner = mgr.cfg.inner_gap;
                     let default = mgr.cfg.scroll_default_width;
                     let ws = &mut mgr.monitors[mi].workspaces[wi];
                     let tiled = tiled_windows(ws);
@@ -15239,6 +15724,55 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 retile_drop(mgr, mi);
                 return;
             }
+            if mgr.layout_at(mi, wi) == "mosaic" {
+                // The natural size scales by dropped over slot size
+                // (layout::mosaic_resized), both visible frames. Not after an
+                // Aero-snap maximise or a native move onto another monitor
+                // (rescaled by its DPI): neither is a resize, it just retiles.
+                let hwnd = hwnd_from(h);
+                let resized = !IsZoomed(hwnd).as_bool()
+                    && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize
+                        == mgr.monitors[mi].hmon;
+                if let Some((slot, _)) = resized.then(|| tile_slot(mgr, h)).flatten() {
+                    let got = match rect {
+                        // The hook's rect has the invisible borders: take
+                        // off the insets the slot was placed with.
+                        Some(r) => {
+                            let a = adjust_for_border(hwnd_from(h), slot);
+                            RECT {
+                                left: r.left + slot.left - a.left,
+                                top: r.top + slot.top - a.top,
+                                right: r.right - (a.right - slot.right),
+                                bottom: r.bottom - (a.bottom - slot.bottom),
+                            }
+                        }
+                        // A native drag already landed.
+                        None => frame_bounds(hwnd_from(h)).unwrap_or(r),
+                    };
+                    // A plain move (title-bar drag) keeps the size: storing
+                    // the shown, capped size would lose the window's own.
+                    // A native drag goes by its own start size: an app that
+                    // refuses its slot keeps another size through a move.
+                    let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
+                    let start = if rect.is_none() {
+                        native_drag_start_size(h)
+                    } else {
+                        None
+                    };
+                    if mosaic_drop_resized(start, size(r), size(slot), size(got)) {
+                        let nat = mosaic_resized(natural_px(mgr, mi, h), slot, got);
+                        natural_store(mgr, mi, h, nat);
+                    } else if rect.is_none() {
+                        // A title-bar move: the same nearest-slot drop as Alt+drag.
+                        let c = (got.left + got.right, got.top + got.bottom);
+                        if let Some(t) = mosaic_target(mgr, mi, h, c) {
+                            swap_windows(&mut mgr.monitors[mi].workspaces[wi].windows, h, t);
+                        }
+                    }
+                }
+                retile_drop(mgr, mi);
+                return;
+            }
             // Tiled order must match what retile_monitor / dwindle_layout use.
             let tiled: Vec<isize> = mgr.monitors[mi].workspaces[wi]
                 .windows
@@ -15250,21 +15784,25 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 })
                 .collect();
             let n = tiled.len();
-            if mgr.monitors[mi].layout == "master" {
+            if mgr.layout_at(mi, wi) == "master" {
                 // Master width sets the ratio; stack windows snap back.
                 if tiled.first() == Some(&h) {
-                    let total =
-                        (wa.right - wa.left - 2 * mgr.cfg.outer_gap - mgr.cfg.inner_gap).max(1);
+                    let total = (wa.right - wa.left - 2 * outer - mgr.cfg.inner_gap).max(1);
                     let mw = (r.right - r.left).max(1);
                     mgr.cfg.master_ratio = (mw as f32 / total as f32).clamp(0.15, 0.85);
                 }
-            } else if let Some(idx) = tiled.iter().position(|&w| w == h) {
+            } else if let Some(idx) = (mgr.layout_at(mi, wi) == "dwindle")
+                .then(|| tiled.iter().position(|&w| w == h))
+                .flatten()
+            {
                 // Dwindle: edit the split ratio so neighbours reflow to fill.
+                // Dwindle only: grid, columns, rows, monocle and floating keep
+                // their tiles, so a drag there snaps back.
                 resize_dwindle(
                     &mut mgr.monitors[mi].workspaces[wi].splits,
                     wa,
                     n,
-                    mgr.cfg.outer_gap,
+                    outer,
                     mgr.cfg.inner_gap,
                     idx,
                     r,
@@ -15360,6 +15898,12 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             let other = mi != mgr.focused_mon;
             mgr.focused_mon = mi;
             let before = mgr.focused().2;
+            // A mouse gesture leaves the pointer where the hand put it: no
+            // cursor_follows_focus warp for this one (keys and IPC still do).
+            // Except with focus_follows_mouse: the next nudge would focus the
+            // column left under the still pointer and undo the wheel's pick.
+            let warp = mgr.cfg.cursor_follows_focus;
+            mgr.cfg.cursor_follows_focus &= mgr.cfg.focus_follows_mouse;
             process(
                 mgr,
                 if carry {
@@ -15368,6 +15912,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     Cmd::ScrollFocus(steps)
                 },
             );
+            mgr.cfg.cursor_follows_focus = warp;
             // A ScrollFocus that moved focused a window there. From a focus on
             // another monitor, a move, or a focus step stopped at the strip
             // end, would leave the real focus behind while focused_mon (what
@@ -15491,6 +16036,8 @@ unsafe fn process_strip(mgr: &mut Manager, cmd: &Cmd) -> bool {
         return false;
     }
     let default = mgr.cfg.scroll_default_width;
+    let stack = mgr.cfg.scroll_move == "stack";
+    let (tile_area, tile_outer) = mgr.tile_area(mi);
     let ws = &mut mgr.monitors[mi].workspaces[a];
     let mut tiled = tiled_windows(ws);
     let cols = ws.strip.columns(&tiled);
@@ -15554,7 +16101,7 @@ unsafe fn process_strip(mgr: &mut Manager, cmd: &Cmd) -> bool {
         MoveGeo(dir) => match dir {
             Dir::Left | Dir::Right => {
                 let n = if matches!(dir, Dir::Left) { -1 } else { 1 };
-                if !ws.move_column(&tiled, h, n) {
+                if !ws.move_step(&tiled, h, n, stack) {
                     move_to_adjacent_monitor(mgr, mi, h, dir);
                     return true;
                 }
@@ -15563,13 +16110,13 @@ unsafe fn process_strip(mgr: &mut Manager, cmd: &Cmd) -> bool {
             Dir::Up => ws.move_tile(&tiled, h, -1),
             Dir::Down => ws.move_tile(&tiled, h, 1),
         },
-        SwapDir(d) => ws.move_column(&tiled, h, d),
+        SwapDir(d) => ws.move_step(&tiled, h, d, stack),
         ScrollMove(n) => {
-            // One column per step; the order changes under each, so the
-            // tiled list is re-read.
+            // One step each; the order changes under each, so the tiled
+            // list is re-read.
             let mut moved = false;
             for _ in 0..n.unsigned_abs() {
-                if !ws.move_column(&tiled, h, n.signum()) {
+                if !ws.move_step(&tiled, h, n.signum(), stack) {
                     break;
                 }
                 moved = true;
@@ -15601,9 +16148,17 @@ unsafe fn process_strip(mgr: &mut Manager, cmd: &Cmd) -> bool {
             true
         }
         CenterColumn => {
-            let view_w = mgr.monitors[mi].work_area.right - mgr.monitors[mi].work_area.left;
+            let view_w = tile_area.right - tile_area.left;
             let ws = &mut mgr.monitors[mi].workspaces[a];
-            match strip_show_offset(&ws.strip, &tiled, h, view_w, &mgr.cfg, Center::Always) {
+            match strip_show_offset(
+                &ws.strip,
+                &tiled,
+                h,
+                view_w,
+                tile_outer,
+                &mgr.cfg,
+                Center::Always,
+            ) {
                 Some(off) if off != ws.strip.offset => {
                     ws.strip.offset = off;
                     true
@@ -19815,7 +20370,8 @@ unsafe fn tab_bars_build(mgr: &Manager) -> Vec<TabBarData> {
         let dpi = monitor_dpi(m.hmon);
         // The same physical height workspace_layout leaves room for.
         let tab_h = dpi_px(mgr.cfg.tab_bar_height, dpi);
-        let out = strip_out(&ws.strip, &tiled, ws.focused, m.work_area, &mgr.cfg, tab_h);
+        let (area, outer) = mgr.tile_area(mi);
+        let out = strip_out(&ws.strip, &tiled, ws.focused, area, outer, &mgr.cfg, tab_h);
         let map = PlaceMap::new(mgr, mi, m.active);
         for (ci, rect, active) in tab_bar_slots(&ws.strip, &cols, ws.focused, &out, &map) {
             // The bar's icon size, so the icons share its cache entries (and
@@ -20739,6 +21295,7 @@ fn manager_loop(cfg: Config) {
             tiling: cfg.start_tiled,
             cfg,
             pending_launch_mon: 0,
+            natural: HashMap::new(),
         };
         assign_existing_windows(&mut m);
         // Into MANAGED before the startup placement, not after it: an app
@@ -21866,6 +22423,7 @@ unsafe extern "system" fn win_event_proc(
         // else snaps back so windows never overlap.
         EVENT_SYSTEM_MOVESIZESTART => {
             NATIVE_DRAG.store(h, Ordering::Relaxed);
+            native_drag_start(h);
             cancel_glide();
         }
         EVENT_SYSTEM_MOVESIZEEND => {
@@ -26212,12 +26770,20 @@ unsafe fn sysmenu_exec(act: SysAct) {
                 // which the exit watchdog may end this process inside (a hung
                 // app): the restart still happens. Its wait (10 s cap) is well
                 // past that bound.
-                let _ = std::process::Command::new(exe)
+                match std::process::Command::new(&exe)
                     .arg("--wait-for-pid")
                     .arg(std::process::id().to_string())
-                    .spawn();
-                restore_all_windows();
-                std::process::exit(0);
+                    .spawn()
+                {
+                    Ok(_) => {
+                        restore_all_windows();
+                        std::process::exit(0);
+                    }
+                    Err(e) => log_error!(
+                        "restart: could not start {}: {e}; still running",
+                        exe.display()
+                    ),
+                }
             }
         }
         SysAct::ExitAstur => {
@@ -28762,22 +29328,31 @@ mod tests {
 
     #[test]
     fn motion_alpha_and_ease_hit_their_ends_and_never_step_back() {
-        for reaimed in [false, true] {
-            assert_eq!(motion_ease(0.0, reaimed), 0.0);
-            assert_eq!(motion_ease(1.0, reaimed), 1.0);
+        for v0 in [None, Some(0.0), Some(1.5), Some(3.0)] {
+            assert_eq!(motion_ease(0.0, v0), 0.0);
+            assert_eq!(motion_ease(1.0, v0), 1.0);
             // Past either end it holds the end (a late frame, a clock skew).
-            assert_eq!(motion_ease(-0.5, reaimed), 0.0);
-            assert_eq!(motion_ease(1.5, reaimed), 1.0);
+            assert_eq!(motion_ease(-0.5, v0), 0.0);
+            assert_eq!(motion_ease(1.5, v0), 1.0);
             let mut last = 0.0;
             for i in 0..=100 {
-                let e = motion_ease(i as f64 / 100.0, reaimed);
-                assert!(e >= last);
+                let e = motion_ease(i as f64 / 100.0, v0);
+                assert!(e >= last - 1e-12, "v0={v0:?} i={i} {e} < {last}");
                 last = e;
             }
+            // motion_slope matches d(motion_ease)/dt inside (0, 1).
+            let dt = 1e-6;
+            for t in [0.1, 0.4, 0.6, 0.9] {
+                let num = (motion_ease(t + dt, v0) - motion_ease(t - dt, v0)) / (2.0 * dt);
+                assert!(
+                    (motion_slope(t, v0) - num).abs() < 1e-4,
+                    "v0={v0:?} t={t}: {} vs {num}",
+                    motion_slope(t, v0)
+                );
+            }
         }
-        // A re-aimed segment is already moving: it starts at speed, the first
-        // one eases in.
-        assert!(motion_ease(0.1, true) > 3.0 * motion_ease(0.1, false));
+        // A re-aimed segment with speed starts faster than the standing ease-in.
+        assert!(motion_ease(0.1, Some(2.0)) > 3.0 * motion_ease(0.1, None));
         assert_eq!(motion_alpha(0, 255, 0.0), 0);
         assert_eq!(motion_alpha(0, 255, 1.0), 255);
         assert_eq!(motion_alpha(255, 0, 0.5), 128);
@@ -28789,7 +29364,7 @@ mod tests {
         // Halfway through a morph (moving and widening), a new layout sends
         // it elsewhere at another size.
         let first = item(rc(0, 0, 640, 480), rc(1000, 0, 1900, 480), MotionKind::Move);
-        let at = motion_rect(&first, motion_ease(0.5, false));
+        let at = motion_rect(&first, motion_ease(0.5, None));
         assert_eq!(at, rc(500, 0, 1270, 480));
         let next = item(
             rc(1000, 0, 1900, 480),
@@ -28799,8 +29374,8 @@ mod tests {
         let seg = retarget_item(at, 255, 255, &next);
         // Frame 0 of the new segment draws exactly where it was, size
         // included: no jump. It ends exactly at its new slot.
-        assert_eq!(motion_rect(&seg, motion_ease(0.0, true)), at);
-        assert_eq!(motion_rect(&seg, motion_ease(1.0, true)), next.to);
+        assert_eq!(motion_rect(&seg, motion_ease(0.0, Some(2.0))), at);
+        assert_eq!(motion_rect(&seg, motion_ease(1.0, Some(2.0))), next.to);
         assert_eq!(seg.kind, MotionKind::Move);
         // A fade and a dim continue from where they are too.
         let fading = MotionItem {
@@ -29009,10 +29584,11 @@ mod tests {
         // test's thread would land in that thread's BMP_FREED.
         let _ = freed();
         let mut c = ColdCache::default();
+        let ep = c.epoch;
         assert!(c.request(0xA));
         assert!(!c.request(0xA), "queued once");
         assert!(c.request(0xB));
-        assert!(c.store(0xA, Some(cold_bmp(0x1A))).is_empty());
+        assert!(c.store(0xA, ep, Some(cold_bmp(0x1A))).is_empty());
         assert!(!c.request(0xA), "stored: not asked again");
         assert_eq!(c.want, vec![0xB]);
         // Handed over whole, once; then a re-ask queues it again.
@@ -29024,21 +29600,34 @@ mod tests {
         assert_eq!(freed(), vec![0x1A]);
         assert!(c.request(0xA));
         // A failed shot stays (no retry), and is never handed over.
-        assert!(c.store(0xB, None).is_empty());
+        assert!(c.store(0xB, ep, None).is_empty());
         assert!(c.take(0xB).is_none());
         assert!(!c.request(0xB));
         // An eviction cancels a request: the shot coming back is not stored
         // but handed back to be freed.
         assert!(c.request(0xC));
         assert!(c.forget(0xC).is_empty());
-        let back = c.store(0xC, Some(cold_bmp(0x1C)));
+        let back = c.store(0xC, ep, Some(cold_bmp(0x1C)));
         assert_eq!(raws(&back), vec![0x1C]);
         assert!(c.snaps.iter().all(|s| s.0 != 0xC));
         drop(back);
         assert_eq!(freed(), vec![0x1C]);
+        // A clear bumps epoch: an in-flight shot taken before clear is dropped
+        // even if the window was requested again under the new epoch.
+        assert!(c.request(0xE));
+        let old_ep = c.epoch;
+        let _ = c.clear();
+        assert!(c.request(0xE));
+        let stale = c.store(0xE, old_ep, Some(cold_bmp(0x1E)));
+        assert_eq!(raws(&stale), vec![0x1E]);
+        assert!(c.take(0xE).is_none());
+        drop(stale);
+        assert_eq!(freed(), vec![0x1E]);
         // Untracked windows leave with their snapshot and their request.
+        let ep = c.epoch;
         assert!(c.request(0xD));
-        assert!(c.store(0xD, Some(cold_bmp(0x1D))).is_empty());
+        assert!(c.request(0xA));
+        assert!(c.store(0xD, ep, Some(cold_bmp(0x1D))).is_empty());
         let gone = c.retain(|h| h != 0xD && h != 0xA);
         assert_eq!(raws(&gone), vec![0x1D]);
         assert!(!c.want.contains(&0xA));
@@ -29046,9 +29635,10 @@ mod tests {
         assert_eq!(freed(), vec![0x1D]);
         // Bounded: the oldest snapshots go first.
         let mut c = ColdCache::default();
+        let ep = c.epoch;
         for i in 0..COLD_MAX as isize + 2 {
             assert!(c.request(0x100 + i));
-            drop(c.store(0x100 + i, Some(cold_bmp(0x200 + i))));
+            drop(c.store(0x100 + i, ep, Some(cold_bmp(0x200 + i))));
         }
         assert_eq!(c.snaps.len(), COLD_MAX);
         assert_eq!(freed(), vec![0x200, 0x201]);
@@ -29060,6 +29650,7 @@ mod tests {
     fn cold_cache_wants_only_the_nearest_candidates_and_never_churns() {
         let _ = freed();
         let mut c = ColdCache::default();
+        let ep = c.epoch;
         // More candidates than fit: only the first (nearest) COLD_MAX queue.
         let cands: Vec<isize> = (0..COLD_MAX as isize + 4).map(|i| 0x100 + i).collect();
         let (queued, dead) = c.want_only(&cands);
@@ -29067,7 +29658,7 @@ mod tests {
         assert_eq!(c.want.as_slice(), &cands[..COLD_MAX]);
         for &h in &cands[..COLD_MAX] {
             assert!(
-                c.store(h, Some(cold_bmp(h + 0x100))).is_empty(),
+                c.store(h, ep, Some(cold_bmp(h + 0x100))).is_empty(),
                 "never overflows"
             );
         }
@@ -29437,6 +30028,7 @@ mod tests {
             tiling: true,
             cfg: Config::defaults(),
             pending_launch_mon: 0,
+            natural: HashMap::new(),
         }
     }
 
@@ -30512,10 +31104,14 @@ mod tests {
             [(0x5B, false), (0x4E, false), (0x4E, true), (0x5B, true)]
         );
         assert_eq!(chord_order(&[0xB3]), [(0xB3, false), (0xB3, true)]);
-        assert_eq!(next_layout("dwindle"), config::LAYOUTS[1]);
+        assert_eq!(
+            config::layout_step("dwindle", "next"),
+            Some(config::LAYOUTS[1])
+        );
         let last = config::LAYOUTS[config::LAYOUTS.len() - 1];
-        assert_eq!(next_layout(last), config::LAYOUTS[0]);
-        assert_eq!(next_layout("bogus"), config::LAYOUTS[0]);
+        assert_eq!(config::layout_step(last, "next"), Some(config::LAYOUTS[0]));
+        assert_eq!(config::layout_step("dwindle", "previous"), Some(last));
+        assert_eq!(config::layout_step("dwindle", "bogus"), None);
     }
 
     #[test]
@@ -30557,11 +31153,12 @@ mod tests {
         assert!(!hotkey_held());
     }
 
-    /// next_layout on another screen's bar changes that screen's layout and
-    /// leaves focused_mon (the screen hotkeys act on) where the focus is.
+    /// next_layout on another screen's bar changes that screen's ACTIVE
+    /// workspace layout only and leaves focused_mon (the screen hotkeys act on)
+    /// where the focus is.
     #[test]
     fn bar_layout_click_keeps_the_focused_monitor() {
-        let mut mgr = test_manager(2, 1);
+        let mut mgr = test_manager(2, 2);
         mgr.cfg
             .bar_clicks
             .push(("layout".into(), 0, "next_layout".into()));
@@ -30569,18 +31166,26 @@ mod tests {
             .iter()
             .position(|w| *w == "layout")
             .unwrap() as u8;
-        let (before, other) = (
-            mgr.monitors[1].layout.clone(),
-            mgr.monitors[0].layout.clone(),
-        );
+        let before = mgr.layout_at(1, 0).to_string();
+        let other = mgr.layout_at(0, 0).to_string();
+        let want = config::layout_step(&before, "next").unwrap();
         let hmon = mgr.monitors[1].hmon;
         unsafe { run_bar_action(&mut mgr, hmon, wgt, 0, 0) };
-        assert_eq!(mgr.monitors[1].layout, next_layout(&before));
-        assert_eq!(mgr.monitors[0].layout, other);
+        assert_eq!(mgr.layout_at(1, 0), want);
+        assert_eq!(mgr.layout_at(1, 1), before, "sibling workspace untouched");
+        assert_eq!(mgr.layout_at(0, 0), other);
         assert_eq!(mgr.focused_mon, 0, "the focus never moved");
-        unsafe { set_monitor_layout(&mut mgr, 1, "bogus".into()) };
-        unsafe { set_monitor_layout(&mut mgr, 9, "grid".into()) };
-        assert_eq!(mgr.monitors[1].layout, next_layout(&before));
+        unsafe { set_workspace_layout(&mut mgr, 1, "bogus") };
+        unsafe { set_workspace_layout(&mut mgr, 9, "grid") };
+        assert_eq!(mgr.layout_at(1, 0), want);
+        // CycleLayout steps the focused monitor's active workspace both ways.
+        unsafe { set_workspace_layout(&mut mgr, 0, "scrolling") };
+        for next in ["mosaic", "floating", "dwindle"] {
+            unsafe { process(&mut mgr, Cmd::CycleLayout(1)) };
+            assert_eq!(mgr.layout_at(0, 0), next);
+        }
+        unsafe { process(&mut mgr, Cmd::CycleLayout(-1)) };
+        assert_eq!(mgr.layout_at(0, 0), "floating");
     }
 
     /// The custom widget's timeout stops the program cmd started, not just
@@ -31554,7 +32159,7 @@ mod tests {
         let mut s = strip_ws(&[], &[(B, 1), (C, 1)]).strip;
         let t = [A, B, C, D];
         // col_px(1920, 0.5, 8, 8) = 948: spans 8..956, 964..1912, 1920..2868.
-        let r = strip_rects(&s, &t, A, area, &cfg, 26);
+        let r = strip_rects(&s, &t, A, area, cfg.outer_gap, &cfg, 26);
         assert_eq!(r.len(), 4);
         assert_eq!((r[0].left, r[0].right), (8, 956));
         assert_eq!((r[1].left, r[1].right), (r[2].left, r[2].right));
@@ -31562,11 +32167,14 @@ mod tests {
         assert_eq!(r[3].left, 1920, "D starts off-screen right");
         // Past the end clamps to the last full view; before 0 clamps to 0.
         s.offset = 100_000;
-        let r = strip_rects(&s, &t, A, area, &cfg, 26);
+        let r = strip_rects(&s, &t, A, area, cfg.outer_gap, &cfg, 26);
         assert_eq!((r[3].left, r[3].right), (964, 1912));
         assert_eq!(r[0].right, 956 - 956);
         s.offset = -50;
-        assert_eq!(strip_rects(&s, &t, A, area, &cfg, 26)[0].left, 8);
+        assert_eq!(
+            strip_rects(&s, &t, A, area, cfg.outer_gap, &cfg, 26)[0].left,
+            8
+        );
         // Tabbed: every tab on one rect, below the tab bar.
         s.cols.insert(
             1,
@@ -31575,11 +32183,11 @@ mod tests {
                 ..meta(0.5)
             },
         );
-        let r = strip_rects(&s, &t, A, area, &cfg, 26);
+        let r = strip_rects(&s, &t, A, area, cfg.outer_gap, &cfg, 26);
         assert_eq!(r[1], r[2]);
         assert_eq!(r[1].top, 8 + 26);
         // Degenerate area: no rects, windows stay where they are.
-        assert!(strip_rects(&s, &t, A, rect(0, 0, 10, 10), &cfg, 26).is_empty());
+        assert!(strip_rects(&s, &t, A, rect(0, 0, 10, 10), cfg.outer_gap, &cfg, 26).is_empty());
     }
 
     // ---- tab bars (scrolling slice 6) ----
@@ -31612,7 +32220,7 @@ mod tests {
             hidden: s.hidden_tabs(&t, focused),
         };
         let slots = |s: &Strip, focused, others: Vec<RECT>, tab_h| {
-            let out = strip_out(s, &t, focused, area, &cfg, tab_h);
+            let out = strip_out(s, &t, focused, area, cfg.outer_gap, &cfg, tab_h);
             tab_bar_slots(s, &cols, focused, &out, &map_for(s, others, focused))
         };
         let bar = rect(1442, 8, 2390, 34);
@@ -31631,9 +32239,9 @@ mod tests {
         assert_eq!(shown[0].1.right, 1912, "clamped to the last full view");
         // No area, no bar; nor off scrolling; nor on a degenerate view.
         assert!(slots(&s, A, vec![], 0).is_empty());
-        let out = strip_out(&s, &t, A, area, &cfg, 26);
+        let out = strip_out(&s, &t, A, area, cfg.outer_gap, &cfg, 26);
         assert!(tab_bar_slots(&s, &cols, A, &out, &PlaceMap::default()).is_empty());
-        let out = strip_out(&s, &t, A, rect(0, 0, 10, 10), &cfg, 26);
+        let out = strip_out(&s, &t, A, rect(0, 0, 10, 10), cfg.outer_gap, &cfg, 26);
         assert!(tab_bar_slots(&s, &cols, A, &out, &map_for(&s, vec![], A)).is_empty());
         // Untabbed: no bar.
         s.cols.get_mut(&1).unwrap().tabbed = false;
@@ -31746,7 +32354,15 @@ mod tests {
         let mut s = Strip::default();
         let t = [A, B, C];
         let show = |s: &Strip, cfg: &Config, h| {
-            strip_show_offset(s, &t, h, 1920, cfg, center_mode(&cfg.scroll_center))
+            strip_show_offset(
+                s,
+                &t,
+                h,
+                1920,
+                cfg.outer_gap,
+                cfg,
+                center_mode(&cfg.scroll_center),
+            )
         };
         // never: the least scroll that shows the column whole.
         assert_eq!(show(&s, &cfg, C), Some(2868 + 8 - 1920));
@@ -32089,12 +32705,18 @@ mod tests {
         }
         let next = [c.key_switch_ws_4, c.key_switch_ws_5, c.key_switch_ws_6]
             .iter()
-            .position(|&k| k == vk)?;
-        one(if shift {
-            Cmd::MoveToNextLocalWs(next)
-        } else {
-            Cmd::SwitchNextLocal(next)
-        })
+            .position(|&k| k == vk);
+        if let Some(next) = next {
+            return one(if shift {
+                Cmd::MoveToNextLocalWs(next)
+            } else {
+                Cmd::SwitchNextLocal(next)
+            });
+        }
+        if vk == c.key_cycle_layout {
+            return pick(Cmd::CycleLayout(1), Cmd::CycleLayout(-1));
+        }
+        None
     }
 
     #[test]
@@ -32323,30 +32945,33 @@ mod tests {
 
     #[test]
     fn alt_wheel_steps_per_notch_once_per_swipe_and_forgets_after_a_pause() {
-        let (mut acc, mut latch) = (0, 0);
-        let mut s = |last, now, delta| scroll_wheel_steps(&mut acc, &mut latch, last, now, delta);
+        let (mut acc, mut latch, mut stepped) = (0, 0, 0);
+        let mut s = |last, now, delta| {
+            scroll_wheel_steps(&mut acc, &mut latch, &mut stepped, last, now, delta)
+        };
         // A notch is a column, and a fast spin can carry two in one event.
         assert_eq!(s(0, 10, 120), 1);
         assert_eq!(s(10, 20, 120), 1);
         assert_eq!(s(20, 30, -240), -2);
-        // A swipe's small deltas add up to one column, and the rest of the
-        // swipe steps no further, however long it runs...
+        // A swipe's small deltas add up to one column, then cool down for
+        // SCROLL_SWIPE_STEP_MS; a long swipe keeps stepping once per cooldown.
         assert_eq!(s(30, 40, 40), 0);
         assert_eq!(s(40, 50, 40), 0);
         assert_eq!(s(50, 60, 40), 1);
-        for t in 0..20 {
-            assert_eq!(s(60 + t * 10, 70 + t * 10, 40), 0);
-        }
-        // ...until a pause over 300 ms: the next swipe steps again.
-        assert_eq!(s(260, 600, 130), 1);
+        assert_eq!(s(60, 70, 40), 0);
+        assert_eq!(s(70, 80, 100), 0); // cooled down: waits in acc
+        assert_eq!(s(80, 250, 40), 1); // cooldown passed: steps once more
+                                       // A single swipe event worth two columns steps once and keeps the second.
+        assert_eq!(s(250, 600, 250), 1);
+        assert_eq!(s(600, 800, 10), 1);
         // A reversal ends a swipe too, and drops its remainder.
-        assert_eq!(s(600, 610, 60), 0);
-        assert_eq!(s(610, 620, -60), 0);
-        assert_eq!(s(620, 630, -60), -1);
+        assert_eq!(s(800, 810, 60), 0);
+        assert_eq!(s(810, 820, -60), 0);
+        assert_eq!(s(820, 830, -60), -1);
         // A partial delta is dropped after a pause, kept inside one.
-        assert_eq!(s(630, 640, 100), 0);
-        assert_eq!(s(640, 1000, 100), 0);
-        assert_eq!(s(1000, 1010, 20), 1);
+        assert_eq!(s(830, 840, 100), 0);
+        assert_eq!(s(840, 1200, 100), 0);
+        assert_eq!(s(1200, 1210, 20), 1);
         // The hook clock wraps (GetTickCount-style).
         assert_eq!(s(u32::MAX - 5, 10, -130), -1);
     }
@@ -32421,12 +33046,12 @@ mod tests {
     fn a_drop_picks_the_window_quarter_its_own_slot_or_a_strip_end() {
         let view = rect(0, 0, 1920, 1080);
         let t = Some((A, rect(400, 0, 800, 1080)));
-        let at = |x, y, own| drop_zone(POINT { x, y }, t, own, view);
+        let at = |x, y, own| drop_zone(POINT { x, y }, t, own, view, &[], &[]);
         assert_eq!(at(450, 500, None), Some(DropAt::Before(A)));
         assert_eq!(at(700, 500, None), Some(DropAt::After(A)));
         assert_eq!(at(799, 500, None), Some(DropAt::After(A)));
         assert_eq!(at(600, 500, None), Some(DropAt::Below(A)));
-        let none = |x, own| drop_zone(POINT { x, y: 500 }, None, own, view);
+        let none = |x, own| drop_zone(POINT { x, y: 500 }, None, own, view, &[], &[]);
         assert_eq!(none(100, None), Some(DropAt::First));
         assert_eq!(none(1500, None), Some(DropAt::Last));
         // Back in its own slot: stay put, never a reorder.
@@ -32434,6 +33059,23 @@ mod tests {
         assert_eq!(
             none(100, Some(rect(1000, 0, 1900, 1080))),
             Some(DropAt::First)
+        );
+        // Gap between columns inserts next to the nearer column, not at an end.
+        let tiles = [(A, rect(100, 0, 500, 1080)), (B, rect(600, 0, 1000, 1080))];
+        let gap = |x, y| drop_zone(POINT { x, y }, None, None, view, &tiles, &[]);
+        assert_eq!(gap(520, 500), Some(DropAt::After(A)));
+        assert_eq!(gap(580, 500), Some(DropAt::Before(B)));
+        assert_eq!(gap(50, 500), Some(DropAt::First));
+        assert_eq!(gap(1100, 500), Some(DropAt::Last));
+        // Inactive tab in `hidden` loses a tie at the same rect.
+        let tabbed = [
+            (A, rect(100, 0, 500, 1080)),
+            (B, rect(100, 0, 500, 1080)),
+            (C, rect(600, 0, 1000, 1080)),
+        ];
+        assert_eq!(
+            drop_zone(POINT { x: 520, y: 500 }, None, None, view, &tabbed, &[A]),
+            Some(DropAt::After(B))
         );
     }
 
@@ -32995,5 +33637,195 @@ mod tests {
             ctx2.active,
             vec![(102, 0, false), (201, 1, false), (101, 1, false)]
         );
+    }
+
+    #[test]
+    fn move_step_stacks_or_swaps_columns_per_scroll_move() {
+        let mut ws = strip_ws(&[A, B, C], &[]);
+        // stack mode: C joins B's column, then expels left of B, then joins A, then expels left of A.
+        assert!(ws.move_step(&[A, B, C], C, -1, true));
+        assert_eq!(ws.strip.columns(&[A, B, C]), vec![vec![A], vec![B, C]]);
+        assert!(ws.move_step(&[A, B, C], C, -1, true));
+        assert_eq!(
+            ws.strip.columns(&[A, C, B]),
+            vec![vec![A], vec![C], vec![B]]
+        );
+        assert!(ws.move_step(&[A, C, B], C, -1, true));
+        assert_eq!(ws.strip.columns(&[A, C, B]), vec![vec![A, C], vec![B]]);
+        assert!(ws.move_step(&[A, C, B], C, -1, true));
+        assert_eq!(
+            ws.strip.columns(&[C, A, B]),
+            vec![vec![C], vec![A], vec![B]]
+        );
+        assert!(!ws.move_step(&[C, A, B], C, -1, true));
+
+        // column mode: whole columns swap past each other without stacking.
+        let mut ws2 = strip_ws(&[A, B, C], &[(B, 1), (C, 1)]);
+        assert!(ws2.move_step(&[A, B, C], C, -1, false));
+        assert_eq!(ws2.strip.columns(&[B, C, A]), vec![vec![B, C], vec![A]]);
+        assert!(!ws2.move_step(&[B, C, A], B, -1, false));
+    }
+
+    #[test]
+    fn mosaic_drop_resized_prefers_native_start_size_over_slot() {
+        // Window refused its narrow slot (400px -> kept 600px) and was only dragged by title bar.
+        assert!(!mosaic_drop_resized(
+            Some((600, 400)),
+            (601, 400),
+            (400, 400),
+            (600, 400),
+        ));
+        // Native resize changed the window from its start size.
+        assert!(mosaic_drop_resized(
+            Some((600, 400)),
+            (720, 400),
+            (600, 400),
+            (720, 400),
+        ));
+        // Without a start size (Alt+right-drag or started maximized), falls back to slot vs got.
+        assert!(!mosaic_drop_resized(
+            None,
+            (600, 400),
+            (600, 400),
+            (602, 400)
+        ));
+        assert!(mosaic_drop_resized(
+            None,
+            (600, 400),
+            (600, 400),
+            (610, 400)
+        ));
+    }
+
+    #[test]
+    fn mostly_outside_identifies_slivers_only() {
+        let mon = rect(0, 0, 1920, 1080);
+        assert!(mostly_outside(&rect(-900, 0, 100, 500), &mon));
+        assert!(!mostly_outside(&rect(-200, 0, 800, 500), &mon));
+        assert!(!mostly_outside(&rect(100, 100, 900, 700), &mon));
+        assert!(!mostly_outside(&rect(0, 0, 0, 0), &mon));
+    }
+
+    fn test_window(w: i32, h: i32) -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                w,
+                h,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn a_snap_maximise_leaves_the_layout_and_last_sent_alone() {
+        unsafe {
+            let w = test_window(100, 100);
+            let style = GetWindowLongW(w, GWL_STYLE) as u32;
+            SetWindowLongW(
+                w,
+                GWL_STYLE,
+                (style | windows::Win32::UI::WindowsAndMessaging::WS_MAXIMIZE.0) as i32,
+            );
+            assert!(IsZoomed(w).as_bool(), "precondition: maximised");
+            let h = w.0 as isize;
+            let mut m = test_manager(1, 1);
+            m.monitors[0].workspaces[0].layout = Some("master");
+            m.monitors[0].workspaces[0].windows = vec![h];
+            m.monitors[0].workspaces[0].focused = h;
+            let ratio = m.cfg.master_ratio;
+            LAST_SENT
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .insert(h, rect(-900, 0, 100, 500));
+            process(&mut m, Cmd::DragResized(h, None));
+            assert_eq!(m.cfg.master_ratio, ratio);
+            assert!(LAST_SENT
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| s.contains_key(&h)));
+            last_sent_forget(h);
+            let _ = DestroyWindow(w);
+        }
+    }
+
+    #[test]
+    fn native_drag_rehomes_an_explicit_float_or_floating_workspace_window() {
+        for layout in [Some("floating"), None] {
+            unsafe {
+                let w = test_window(100, 100);
+                let h = w.0 as isize;
+                let mut m = test_manager(2, 1);
+                m.monitors[1].hmon = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST).0 as isize;
+                m.monitors[0].workspaces[0].layout = layout;
+                m.monitors[0].workspaces[0].windows = vec![h];
+                m.monitors[0].workspaces[0].focused = h;
+                if layout.is_none() {
+                    m.monitors[0].workspaces[0].floating.push(h);
+                }
+                process(&mut m, Cmd::DragResized(h, None));
+                assert_eq!(m.locate(h), Some((1, 0)), "{layout:?}");
+                assert_eq!(
+                    m.monitors[1].workspaces[0].floating.contains(&h),
+                    layout.is_none()
+                );
+                let _ = DestroyWindow(w);
+            }
+        }
+    }
+
+    #[test]
+    fn a_mosaic_drop_takes_the_nearest_slot_and_promote_aims_at_middle() {
+        unsafe {
+            let (wa, wb, wc) = (
+                test_window(100, 100),
+                test_window(100, 100),
+                test_window(100, 100),
+            );
+            let (a, b, c) = (wa.0 as isize, wb.0 as isize, wc.0 as isize);
+            let mut mgr = test_manager(1, 1);
+            mgr.monitors[0].workspaces[0].windows = vec![a, b, c];
+            mgr.monitors[0].workspaces[0].focused = a;
+            mgr.monitors[0].workspaces[0].layout = Some("mosaic");
+            mgr.natural.insert(a, (300, 200));
+            mgr.natural.insert(b, (300, 200));
+            mgr.natural.insert(c, (300, 200));
+            let slot = |mgr: &Manager, h: isize| {
+                let v = workspace_layout(mgr, 0, 0);
+                let r = v.iter().find(|(w, _)| *w == h).unwrap().1;
+                (r.left + r.right, r.top + r.bottom)
+            };
+            let home = slot(&mgr, a);
+            // Dropping `a` over `c`'s centre targets `c`.
+            let target = mosaic_target(&mgr, 0, a, slot(&mgr, c));
+            assert_eq!(target, Some(c));
+            // Dropping `a` on its own centre stays put.
+            assert_eq!(mosaic_target(&mgr, 0, a, home), None);
+            // PromoteMaster in mosaic moves focused `a` closer to the middle.
+            let (area, _) = mgr.tile_area(0);
+            let mid = (area.left + area.right, area.top + area.bottom);
+            let dist =
+                |p: (i32, i32)| ((p.0 - mid.0) as i64).pow(2) + ((p.1 - mid.1) as i64).pow(2);
+            let before = dist(home);
+            process(&mut mgr, Cmd::PromoteMaster);
+            assert!(dist(slot(&mgr, a)) < before);
+            // Floating layout places nothing.
+            mgr.monitors[0].workspaces[0].layout = Some("floating");
+            assert!(workspace_layout(&mgr, 0, 0).is_empty());
+            let _ = DestroyWindow(wa);
+            let _ = DestroyWindow(wb);
+            let _ = DestroyWindow(wc);
+        }
     }
 }

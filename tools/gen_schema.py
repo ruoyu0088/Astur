@@ -49,6 +49,8 @@ OVERRIDES = {
     # A list of screens, not a key bind: its comment mentions the keys it
     # changes and its default `all` matches the "keys" heuristic below.
     ("astur", "switch_ws_monitors"): ("text", ""),
+    # Accepts either one integer or four CSS-order integers (top, right, bottom, left).
+    ("astur", "outer_gap"): ("text", ""),
 }
 
 # The single-key binds: one key name each, whether it is `J` or `[`.
@@ -56,8 +58,8 @@ KEY_BLINDS = (
     "key_focus_next", "key_focus_prev", "key_shrink_master", "key_grow_master",
     "key_promote_master", "key_toggle_tiling", "key_toggle_float",
     "key_close_window", "key_cycle_width", "key_center_column",
-    "key_consume_left", "key_consume_right", "key_fill_desktop",
-    "key_system_menu", "hide_taskbar_hotkey",
+    "key_consume_left", "key_consume_right", "key_cycle_layout",
+    "key_fill_desktop", "key_system_menu", "hide_taskbar_hotkey",
     "key_minimize_window", "key_swap_workspace", "key_restore_all",
     "key_switch_ws_1", "key_switch_ws_2", "key_switch_ws_3",
     "key_switch_ws_4", "key_switch_ws_5", "key_switch_ws_6",
@@ -97,6 +99,8 @@ HELP_OVERRIDES = {
         "Stack the window on the left into the focused column.",
     ("astur", "key_consume_right"):
         "Push the focused window into the column on the right.",
+    ("astur", "key_cycle_layout"):
+        "Switch the current workspace to the next layout; with Shift, the previous one.",
     ("astur", "key_fill_desktop"):
         "Fill the whole work area with the focused window, or put everything "
         "back (the same key toggles).",

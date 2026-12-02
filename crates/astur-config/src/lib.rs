@@ -44,22 +44,25 @@ pub struct HotkeyDef {
 /// Runtime configuration, loaded from astur.conf + navbar.conf at startup.
 #[derive(Clone, PartialEq)]
 pub struct Config {
-    pub per_monitor: bool,        // true: Alt+1..9 switches focused monitor only
-    pub start_tiled: bool,        // tile automatically on launch
-    pub outer_gap: i32,           // gap between windows and screen edge
-    pub inner_gap: i32,           // gap between adjacent windows
-    pub master_ratio: f32,        // fraction of width given to the master window
-    pub workspaces: usize,        // shared: total; per_monitor: each (1..=MAX_WORKSPACES)
-    pub workspace_keys: Vec<u32>, // VK code per workspace; Alt+key switches, +Shift moves
+    pub per_monitor: bool,         // true: Alt+1..9 switches focused monitor only
+    pub start_tiled: bool,         // tile automatically on launch
+    pub outer_gap: i32,            // gap between windows and screen edge (the smallest edge's)
+    pub outer_gap_extra: [i32; 4], // per edge above outer_gap: top, right, bottom, left
+    pub inner_gap: i32,            // gap between adjacent windows
+    pub master_ratio: f32,         // fraction of width given to the master window
+    pub workspaces: usize,         // shared: total; per_monitor: each (1..=MAX_WORKSPACES)
+    pub workspace_keys: Vec<u32>,  // VK code per workspace; Alt+key switches, +Shift moves
     pub workspace_names: Vec<String>, // optional display names, in workspace order
     pub workspace_icons: Vec<String>, // optional short labels/icons, in workspace order
-    pub layout: String,           // default layout: one of LAYOUTS
+    pub layout: String,            // default layout: one of LAYOUTS
     pub monitor_layouts: Vec<String>, // per monitor (1st entry = monitor 1); "" = `layout`
     pub workspace_layouts: Vec<String>, // per workspace (1st entry = ws 1); "" = its monitor's layout
+    pub monitor_outer_gaps: Vec<String>, // per monitor, gap_entry form; "" = `outer_gap`
     pub scroll_default_width: f32,      // scrolling: new column width, fraction of the view
     pub scroll_width_presets: Vec<f32>, // scrolling: column widths Alt+R cycles
     pub scroll_height_presets: Vec<f32>, // scrolling: tile heights Alt+Shift+R cycles
     pub scroll_center: String,          // scrolling viewport: never | always | on-overflow
+    pub scroll_move: String,            // scrolling: what move-column moves: column | stack
     pub tab_bar_height: i32,            // tabbed-column tab bar, logical px
     pub terminal: String,               // command launched by Alt+Enter
     pub browser: String,                // Alt+Shift+Enter; empty = default browser
@@ -219,25 +222,26 @@ pub struct Config {
     pub key_center_column: u32,  // Alt+<key> scrolling: centre focused column (default X)
     pub key_consume_left: u32,   // Alt+<key> scrolling: consume/expel left (default [)
     pub key_consume_right: u32,  // Alt+<key> scrolling: consume/expel right (default ])
-    pub key_fill_desktop: u32,   // Alt+<key> maximize the workspace, focused on top (default E)
-    pub key_system_menu: u32,    // Alt+<key> open the power menu (default M)
+    pub key_cycle_layout: u32, // Alt+<key> next layout of this workspace, +Shift previous (default Y)
+    pub key_fill_desktop: u32, // Alt+<key> maximize the workspace, focused on top (default E)
+    pub key_system_menu: u32,  // Alt+<key> open the power menu (default M)
     pub key_swap_workspace: u32, // Alt+<key> enter swap-workspace mode (default P)
-    pub key_switch_ws_1: u32,    // Alt+<key> go to the focused monitor's 1st workspace (default ,)
-    pub key_switch_ws_2: u32,    // Alt+<key> go to its 2nd workspace (default .)
-    pub key_switch_ws_3: u32,    // Alt+<key> go to its 3rd workspace (default /)
-    pub key_switch_ws_4: u32,    // Alt+<key> go to the NEXT monitor's 1st workspace (default L)
-    pub key_switch_ws_5: u32,    // Alt+<key> go to its 2nd workspace (default ;)
-    pub key_switch_ws_6: u32,    // Alt+<key> go to its 3rd workspace (default ')
-    pub theme: String,           // popup palette: dark | light | auto (follows Windows)
-    pub acrylic: bool,           // experimental acrylic blur behind the popups
-    pub bar_floating: bool,      // detached rounded bar (margins from the screen edges)
-    pub bar_margin: i32,         // gap between a floating bar and the screen edges (px)
-    pub bar_radius: i32,         // floating-bar corner radius (px)
-    pub bar_autohide: bool,      // slide the bar away; reveal on screen-edge hover
-    pub bar_wheel_ws: bool,      // mouse wheel over the bar cycles workspaces
-    pub bar_show_net: bool,      // show network up/down speed
-    pub bar_show_volume: bool,   // show volume % (wheel adjusts, click mutes)
-    pub bar_show_apps: bool,     // show app buttons for the active workspace's windows
+    pub key_switch_ws_1: u32,  // Alt+<key> go to the focused monitor's 1st workspace (default ,)
+    pub key_switch_ws_2: u32,  // Alt+<key> go to its 2nd workspace (default .)
+    pub key_switch_ws_3: u32,  // Alt+<key> go to its 3rd workspace (default /)
+    pub key_switch_ws_4: u32,  // Alt+<key> go to the NEXT monitor's 1st workspace (default L)
+    pub key_switch_ws_5: u32,  // Alt+<key> go to its 2nd workspace (default ;)
+    pub key_switch_ws_6: u32,  // Alt+<key> go to its 3rd workspace (default ')
+    pub theme: String,         // popup palette: dark | light | auto (follows Windows)
+    pub acrylic: bool,         // experimental acrylic blur behind the popups
+    pub bar_floating: bool,    // detached rounded bar (margins from the screen edges)
+    pub bar_margin: i32,       // gap between a floating bar and the screen edges (px)
+    pub bar_radius: i32,       // floating-bar corner radius (px)
+    pub bar_autohide: bool,    // slide the bar away; reveal on screen-edge hover
+    pub bar_wheel_ws: bool,    // mouse wheel over the bar cycles workspaces
+    pub bar_show_net: bool,    // show network up/down speed
+    pub bar_show_volume: bool, // show volume % (wheel adjusts, click mutes)
+    pub bar_show_apps: bool,   // show app buttons for the active workspace's windows
     pub bar_show_media: bool,
     pub bar_left: Vec<String>, // widget names, left zone (drawn left-to-right)
     pub bar_center: Vec<String>, // widget names, centered in the remaining gap
@@ -357,6 +361,7 @@ pub const BAR_ACTIONS: &[(&str, &str)] = &[
     ("workspace_next", "Next workspace"),
     ("workspace_prev", "Previous workspace"),
     ("next_layout", "Next layout"),
+    ("previous_layout", "Previous layout"),
     ("restore_all", "Restore every minimized window"),
     ("switch_workspace", "Go to workspace\u{2026}"),
     ("launch", "Open an app or command\u{2026}"),
@@ -615,10 +620,30 @@ pub const LAYOUTS: &[&str] = &[
     "dwindle",
     "master",
     "columns",
+    "rows",
     "grid",
     "monocle",
     "scrolling",
+    "mosaic",
+    "floating",
 ];
+
+/// What the `layout` action's argument `arg` switches a workspace on `cur`
+/// to (#28): a name from LAYOUTS, or `next` / `previous`, which step through
+/// LAYOUTS in order and wrap both ways (from an unknown `cur`: the first).
+/// None for anything else, so it is the one check of that argument for the
+/// IPC, extra hotkeys and bar clicks.
+pub fn layout_step(cur: &str, arg: &str) -> Option<&'static str> {
+    let d = match arg {
+        "next" => 1,
+        "previous" => LAYOUTS.len() - 1,
+        _ => return LAYOUTS.iter().find(|l| **l == arg).copied(),
+    };
+    Some(match LAYOUTS.iter().position(|l| *l == cur) {
+        Some(i) => LAYOUTS[(i + d) % LAYOUTS.len()],
+        None => LAYOUTS[0],
+    })
+}
 
 /// Most workspaces `workspaces =` accepts (#18). The settings slider uses it
 /// too, so the GUI can reach every value the parser accepts (a value dragged
@@ -1181,6 +1206,7 @@ impl Config {
             per_monitor: false,
             start_tiled: true,
             outer_gap: 8,
+            outer_gap_extra: [0; 4],
             inner_gap: 8,
             master_ratio: 0.55,
             workspaces: 10,
@@ -1196,10 +1222,12 @@ impl Config {
             layout: "dwindle".to_string(),
             monitor_layouts: Vec::new(),
             workspace_layouts: Vec::new(),
+            monitor_outer_gaps: Vec::new(),
             scroll_default_width: 0.5,
             scroll_width_presets: SCROLL_WIDTHS.to_vec(),
             scroll_height_presets: SCROLL_HEIGHTS.to_vec(),
             scroll_center: "never".to_string(),
+            scroll_move: "column".to_string(),
             tab_bar_height: 26,
             terminal: "wt.exe".to_string(),
             browser: String::new(),
@@ -1354,6 +1382,7 @@ impl Config {
             key_center_column: 0x58,   // X
             key_consume_left: 0xDB,    // [ (VK_OEM_4)
             key_consume_right: 0xDD,   // ] (VK_OEM_6)
+            key_cycle_layout: 0x59,    // Y
             key_fill_desktop: 0x45,    // E
             key_system_menu: 0x4D,     // M
             key_swap_workspace: 0x50,  // P
@@ -1483,6 +1512,22 @@ impl Config {
             Some(l) if !l.is_empty() => Some(l),
             _ => None,
         }
+    }
+
+    /// `outer_gap` per edge: top, right, bottom, left, each 0..=500 as
+    /// `parse_gaps`.
+    pub fn outer_gaps(&self) -> [i32; 4] {
+        self.outer_gap_extra
+            .map(|e| (self.outer_gap + e).clamp(0, 500))
+    }
+
+    /// Monitor `index`'s outer gaps (0-based, as layout_for_monitor): its
+    /// `monitor_outer_gaps` entry when set, else `outer_gap`.
+    pub fn outer_gaps_for_monitor(&self, index: usize) -> [i32; 4] {
+        self.monitor_outer_gaps
+            .get(index)
+            .and_then(|g| parse_gaps(g))
+            .unwrap_or_else(|| self.outer_gaps())
     }
 
     /// What clicking `widget` with `button` (0 left, 1 right, 2 middle)
@@ -1618,11 +1663,17 @@ start_tiled = true
 #             bottom corner (spiral default).
 #   master  = one large master column on the left, the rest stacked on the right.
 #   columns = equal-width columns
+#   rows    = equal-height full-width rows, top to bottom (portrait monitors)
 #   grid    = balanced rows and columns
 #   monocle = every tiled window fills work area; focused window sits on top
 #   scrolling = Niri-style: windows sit in columns on an endless horizontal
 #             strip; columns past the screen edge are a scroll away.
-# values: dwindle | master | columns | grid | monocle | scrolling
+#   mosaic  = every window keeps its own size, in centred rows; they all
+#             shrink together only when they don't fit (grid below half size).
+#             Alt + right-drag and Alt+Z / Alt+C change a window's size.
+#   floating = Astur places nothing: windows stay where you put them.
+# values: dwindle | master | columns | rows | grid | monocle | scrolling |
+#         mosaic | floating
 layout = dwindle
 
 # Per-monitor layout, by monitor number (1 = leftmost, as in window_rules).
@@ -1634,6 +1685,9 @@ monitor_layouts =
 # 'default' = use the workspace's monitor's layout. Example: scrolling on
 # ws1, the monitor layout for ws2, master on ws3:
 #   workspace_layouts = scrolling, , master
+# Alt+Y / Alt+Shift+Y (key_cycle_layout) and a layout hotkey (extra_hotkeys
+# action layout: a name, next or previous) change only the workspace you are
+# on, until the next config reload.
 workspace_layouts =
 
 # Fraction of the width given to the master window (master layout, and the
@@ -1652,8 +1706,18 @@ scroll_height_presets = 0.333, 0.5, 0.667
 #   never       = scrolls only as far as needed to show it fully
 #   always      = keeps the focused column centred
 #   on-overflow = stays put if the column fits, otherwise centres it
+# Columns that all fit on screen sit centred whatever this says.
 # values: never | always | on-overflow
 scroll_center = never
+# What Alt+Shift+Left / Right move along the strip (and Alt+Shift+A / D,
+# Shift+wheel and the move_column IPC commands with them):
+#   column = the whole column swaps places with the next one
+#   stack  = only the window: it stacks into the next column, the next press
+#            takes it into a column of its own past it, and so on. Its own
+#            column width does not travel with it: a new column starts at
+#            scroll_default_width
+# values: column | stack
+scroll_move = column
 # Height of the tab bar on a tabbed column (Alt+Shift+T).  int 16 - 64
 tab_bar_height = 26
 
@@ -1661,8 +1725,16 @@ tab_bar_height = 26
 # Gaps
 # ---------------------------------------------------------------------------
 
-# Gap in pixels between windows and the screen edge.  int (>= 0)
+# Gap in pixels between windows and the screen edge.  int 0 - 500
+# One value for every edge, or four for top, right, bottom, left (as in CSS),
+# e.g. room for an auto-hide taskbar at the bottom:  outer_gap = 8, 8, 60, 8
 outer_gap = 8
+# Per-monitor outer gap, by monitor number (1 = leftmost, as in
+# monitor_layouts). Empty or 'default' = outer_gap above. Commas split the
+# monitors, so give one monitor's four values with spaces. Example: monitor 1
+# gets 48 at the bottom, monitor 2 the default:
+#   monitor_outer_gaps = 16 16 48 16, default
+monitor_outer_gaps =
 # Gap in pixels between adjacent windows.  int (>= 0)
 inner_gap = 8
 
@@ -1964,7 +2036,9 @@ main_key = ralt
 #   Alt+Shift+, / . / /    move the focused window to that workspace
 #   Alt+Shift+L ; '        move the focused window to the next screen's workspace
 #   Alt+Z / Alt+C        master layout: shrink / grow the master column;
-#                        dwindle layout: shrink / grow the focused window's split
+#                        dwindle layout: shrink / grow the focused window's split;
+#                        mosaic: the focused window 10% smaller / bigger
+#   Alt+Y / Alt+Shift+Y  next / previous layout of this workspace
 #   Alt+F                toggle floating for the focused window
 #   Alt+W                close the focused window
 #   Alt+Q                minimize the focused window; press again quickly to restore
@@ -2023,6 +2097,9 @@ key_cycle_width = R
 key_center_column = X
 key_consume_left = [
 key_consume_right = ]
+# Alt+Y / Alt+Shift+Y: this workspace's next / previous layout. Bound after
+# the workspace keys, so a workspace key or extra hotkey on Y keeps it.  key
+key_cycle_layout = Y
 key_fill_desktop = E
 key_system_menu = M
 # Alt+P enters SWAP MODE: the screen shows SWAP MODE, and the next key
@@ -2232,7 +2309,7 @@ workspace_apps = 0
 #   language_settings next_input storage_settings display_settings
 #   windows_settings astur_settings task_manager open_drive
 #   media_play_pause media_next media_prev launcher system_menu
-#   workspace_next workspace_prev next_layout restore_all
+#   workspace_next workspace_prev next_layout previous_layout restore_all
 #   switch_workspace N        (go to workspace N)
 #   launch COMMAND            (as extra_hotkeys' launch)
 # Without a line, a click does this (left / right; middle does nothing):
@@ -2701,6 +2778,38 @@ fn parse_widgets(v: &str) -> Vec<String> {
 /// lower-cased. Text widgets only (workspaces and apps draw their own marks
 /// and icons on the surface); a colour is a swatch name, `surface` or #hex.
 /// Anything else is dropped, as `parse_widgets` drops a typo.
+/// An outer gap: one number for every edge, or four for top, right, bottom,
+/// left (CSS order) split by commas and/or spaces, each clamped to 0..=500.
+/// None for anything else, so the caller keeps what it had.
+pub fn parse_gaps(v: &str) -> Option<[i32; 4]> {
+    let n: Vec<i32> = (v.split([',', ' ', '\t']).filter(|t| !t.is_empty()))
+        .map(|t| t.parse::<i32>().map(|n| n.clamp(0, 500)))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    match n[..] {
+        [a] => Some([a; 4]),
+        [t, r, b, l] => Some([t, r, b, l]),
+        _ => None,
+    }
+}
+
+/// Gaps `g` as conf text: one number when every edge matches, else all four
+/// joined by `sep` (", " for outer_gap; " " in a monitor_outer_gaps entry,
+/// whose commas split monitors).
+pub fn gaps_text(g: [i32; 4], sep: &str) -> String {
+    if g.iter().all(|&e| e == g[0]) {
+        g[0].to_string()
+    } else {
+        g.map(|e| e.to_string()).join(sep)
+    }
+}
+
+/// One monitor_outer_gaps entry, canonical: "" (inherit outer_gap) for
+/// empty, `default` or anything parse_gaps refuses.
+pub fn gap_entry(v: &str) -> String {
+    parse_gaps(v).map_or_else(String::new, |g| gaps_text(g, " "))
+}
+
 fn parse_widget_colors(v: &str) -> Vec<(String, String)> {
     // `cpu: orange` (a YAML habit) splits into `cpu:` and `orange`, both
     // dropped, and a later GUI edit then erased them from the file. Glue a
@@ -2929,9 +3038,23 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             "workspace_mode" => c.per_monitor = v.eq_ignore_ascii_case("per_monitor"),
             "start_tiled" => c.start_tiled = parse_bool(v),
             "outer_gap" => {
-                if let Ok(n) = v.parse::<i32>() {
-                    c.outer_gap = n.clamp(0, 500);
+                // outer_gap stays the uniform reading (the smallest edge);
+                // the rest rides on top per edge (outer_gaps()).
+                if let Some(g) = parse_gaps(v) {
+                    let base = g.into_iter().min().unwrap_or(0);
+                    c.outer_gap = base;
+                    c.outer_gap_extra = g.map(|e| e - base);
                 }
+            }
+            "monitor_outer_gaps" => {
+                // Positional like monitor_layouts, so an entry's four values
+                // are split by spaces: the commas split monitors.
+                let l: Vec<String> = v.split(',').map(gap_entry).collect();
+                c.monitor_outer_gaps = if l.iter().all(String::is_empty) {
+                    Vec::new()
+                } else {
+                    l
+                };
             }
             "inner_gap" => {
                 if let Ok(n) = v.parse::<i32>() {
@@ -3025,6 +3148,10 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                 } else if m == "on_overflow" {
                     c.scroll_center = "on-overflow".to_string(); // underscore spelling
                 }
+            }
+            "scroll_move" => {
+                let stack = v.trim().eq_ignore_ascii_case("stack");
+                c.scroll_move = if stack { "stack" } else { "column" }.to_string();
             }
             "tab_bar_height" => {
                 if let Ok(n) = v.parse::<i32>() {
@@ -3305,6 +3432,11 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             "key_consume_right" => {
                 if let Some(k) = key_to_vk(v) {
                     c.key_consume_right = k;
+                }
+            }
+            "key_cycle_layout" => {
+                if let Some(k) = key_to_vk(v) {
+                    c.key_cycle_layout = k;
                 }
             }
             "key_fill_desktop" => {
@@ -3718,6 +3850,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         per_monitor,
         start_tiled,
         outer_gap,
+        outer_gap_extra,
         inner_gap,
         master_ratio,
         workspaces,
@@ -3727,10 +3860,12 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         layout,
         monitor_layouts,
         workspace_layouts,
+        monitor_outer_gaps,
         scroll_default_width,
         scroll_width_presets,
         scroll_height_presets,
         scroll_center,
+        scroll_move,
         tab_bar_height,
         terminal,
         browser,
@@ -3866,6 +4001,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         key_center_column,
         key_consume_left,
         key_consume_right,
+        key_cycle_layout,
         key_fill_desktop,
         key_system_menu,
         key_swap_workspace,
@@ -3930,9 +4066,10 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     }
     // Workspace model and tile geometry. The bar keys here feed reserve_bar
     // (the work area the tiles fill), so they re-tile as well as rebuild.
-    diff!(wm: per_monitor, workspaces, outer_gap, inner_gap, master_ratio, layout);
-    diff!(wm: monitor_layouts, workspace_layouts, scroll_default_width, scroll_width_presets);
-    diff!(wm: scroll_height_presets, scroll_center, tab_bar_height);
+    diff!(wm: per_monitor, workspaces, outer_gap, outer_gap_extra, inner_gap, master_ratio, layout);
+    diff!(wm: monitor_layouts, workspace_layouts, monitor_outer_gaps, scroll_default_width);
+    diff!(wm: scroll_width_presets, scroll_height_presets, scroll_center, tab_bar_height);
+    diff!(live: scroll_move);
     diff!(wm: bar_enabled, bar_height, bar_bottom, bar_floating, bar_margin, bar_autohide);
     // `shape` decides floating, which changes the reserved height; `monitors`
     // which screens reserve one at all.
@@ -3998,7 +4135,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: key_toggle_tiling, key_toggle_float, key_close_window, key_minimize_window);
     diff!(live: key_restore_all);
     diff!(live: key_cycle_width, key_center_column, key_consume_left, key_consume_right);
-    diff!(live: key_fill_desktop, key_system_menu, key_swap_workspace);
+    diff!(live: key_cycle_layout, key_fill_desktop, key_system_menu, key_swap_workspace);
     diff!(live: key_switch_ws_1, key_switch_ws_2, key_switch_ws_3);
     diff!(live: key_switch_ws_4, key_switch_ws_5, key_switch_ws_6);
     // Read per command by the manager (`mgr.cfg`), so live only: it must
@@ -4216,6 +4353,8 @@ pub enum Action {
     MoveUp,
     MoveRight,
     MoveDown,
+    NextLayout,
+    PreviousLayout,
     FillDesktop,
     SwitchWorkspace,
     MoveToWorkspace,
@@ -4231,7 +4370,7 @@ pub enum Action {
 impl Action {
     /// Every action in declaration order (`ALL[a as usize] == a`), which is
     /// how a table entry stores it.
-    pub const ALL: [Action; 46] = {
+    pub const ALL: [Action; 48] = {
         use Action::*;
         [
             Launcher,
@@ -4270,6 +4409,8 @@ impl Action {
             MoveUp,
             MoveRight,
             MoveDown,
+            NextLayout,
+            PreviousLayout,
             FillDesktop,
             SwitchWorkspace,
             MoveToWorkspace,
@@ -4323,6 +4464,8 @@ impl Action {
             MoveUp => "Move the window up",
             MoveRight => "Move the window right",
             MoveDown => "Move the window down",
+            NextLayout => "Next layout",
+            PreviousLayout => "Previous layout",
             FillDesktop => "Maximize the workspace, focused window on top",
             SwitchWorkspace => "Go to a workspace",
             MoveToWorkspace => "Move the window to a workspace",
@@ -4755,6 +4898,9 @@ pub fn compile_keys(c: &Config) -> Keymap {
         k.put_loose(c, m, vk, (SwitchWorkspace, i as u16), false);
         k.put_loose(c, m | MOD_SHIFT, vk, (MoveToWorkspace, i as u16), false);
     }
+    // After the workspace keys: a workspace key the user already had on Y
+    // keeps it, and the clash is reported here.
+    k.put_builtin(c, c.key_cycle_layout, NextLayout, Some(PreviousLayout));
     k
 }
 
@@ -5024,18 +5170,61 @@ outer_gap = 4
     }
 
     #[test]
-    fn layouts_lists_all_six() {
+    fn layouts_lists_all_nine() {
         for name in [
             "dwindle",
             "master",
             "columns",
+            "rows",
             "grid",
             "monocle",
             "scrolling",
+            "mosaic",
+            "floating",
         ] {
             assert!(LAYOUTS.contains(&name), "{name}");
         }
-        assert_eq!(LAYOUTS.len(), 6);
+        assert_eq!(LAYOUTS.len(), 9);
+        assert_eq!(layout_step("columns", "next"), Some("rows"));
+        assert_eq!(layout_step("rows", "next"), Some("grid"));
+        assert_eq!(layout_step("scrolling", "next"), Some("mosaic"));
+        assert_eq!(layout_step("mosaic", "next"), Some("floating"));
+        assert_eq!(layout_step("floating", "next"), Some("dwindle"));
+        assert_eq!(layout_step("dwindle", "previous"), Some("floating"));
+        assert_eq!(layout_step("dwindle", "grid"), Some("grid"));
+        assert_eq!(layout_step("dwindle", "nope"), None);
+    }
+
+    #[test]
+    fn outer_gaps_parse_per_edge_and_per_monitor() {
+        let c = parse_text("outer_gap = 12");
+        assert_eq!((c.outer_gap, c.outer_gaps()), (12, [12; 4]));
+        for v in ["8, 8, 60, 8", "8 8 60 8", "8,8 60  ,8"] {
+            let c = parse_text(&format!("outer_gap = {v}"));
+            assert_eq!((c.outer_gap, c.outer_gaps()), (8, [8, 8, 60, 8]), "{v}");
+        }
+        assert_eq!(
+            parse_text("outer_gap = 900, 0, -5, 3").outer_gaps(),
+            [500, 0, 0, 3]
+        );
+        for v in ["8 60", "8, 8, 60", "8, 8, 60, 8, 8", "8px", ""] {
+            let c = parse_text(&format!("outer_gap = 20\nouter_gap = {v}"));
+            assert_eq!(c.outer_gaps(), [20; 4], "{v:?}");
+        }
+        assert_eq!(gaps_text([8, 8, 60, 8], ", "), "8, 8, 60, 8");
+        assert_eq!(gaps_text([5; 4], ", "), "5");
+        let c = parse_text(
+            "outer_gap = 8, 8, 60, 8\nmonitor_outer_gaps = 16 16 48 16, default, 40, oops",
+        );
+        assert_eq!(c.monitor_outer_gaps, vec!["16 16 48 16", "", "40", ""]);
+        assert_eq!(c.outer_gaps_for_monitor(0), [16, 16, 48, 16]);
+        assert_eq!(c.outer_gaps_for_monitor(1), [8, 8, 60, 8]);
+        assert_eq!(c.outer_gaps_for_monitor(2), [40; 4]);
+        assert_eq!(c.outer_gaps_for_monitor(9), [8, 8, 60, 8]);
+        for v in ["", "default", " , "] {
+            let c = parse_text(&format!("monitor_outer_gaps = {v}"));
+            assert!(c.monitor_outer_gaps.is_empty(), "{v:?}");
+        }
     }
 
     #[test]
@@ -5100,6 +5289,7 @@ outer_gap = 4
         assert_eq!(d.scroll_width_presets, vec![0.333, 0.5, 0.667, 1.0]);
         assert_eq!(d.scroll_height_presets, vec![0.333, 0.5, 0.667]);
         assert_eq!(d.scroll_center, "never");
+        assert_eq!(d.scroll_move, "column");
         assert_eq!(d.tab_bar_height, 26);
 
         let mut c = Config::defaults();
@@ -5136,6 +5326,10 @@ outer_gap = 4
         assert_eq!(c.scroll_center, "on-overflow");
         parse_into(&mut c, "scroll_center = never");
         assert_eq!(c.scroll_center, "never");
+        parse_into(&mut c, "scroll_move = STACK");
+        assert_eq!(c.scroll_move, "stack");
+        parse_into(&mut c, "scroll_move = sideways");
+        assert_eq!(c.scroll_move, "column");
 
         parse_into(&mut c, "tab_bar_height = 5");
         assert_eq!(c.tab_bar_height, 16);
@@ -5160,6 +5354,26 @@ outer_gap = 4
         assert_eq!(c.key_center_column, 0x71);
         assert_eq!(c.key_consume_left, 0xDD);
         assert_eq!(c.key_consume_right, 0xDD, "invalid name keeps the default");
+        assert_eq!(d.key_cycle_layout, 0x59);
+        assert_eq!(parse_text("key_cycle_layout = q").key_cycle_layout, 0x51);
+        assert_eq!(parse_text("key_cycle_layout = ??").key_cycle_layout, 0x59);
+    }
+
+    #[test]
+    fn cycle_layout_key_yields_to_the_workspace_keys() {
+        let c = default_config();
+        let m = keymap(&c);
+        assert_eq!(m[&(MOD_ALT, 0x59)], (Action::NextLayout, 0));
+        assert_eq!(m[&(MOD_ALT | MOD_SHIFT, 0x59)], (Action::PreviousLayout, 0));
+        assert!(compile_keys(&c).issues.is_empty());
+        let mut c = default_config();
+        c.workspace_keys = vec![0x59, 0x55, 0x49, 0x4F];
+        assert_eq!(keymap(&c)[&(MOD_ALT, 0x59)], (Action::SwitchWorkspace, 0));
+        let clash: Vec<_> = (compile_keys(&c).issues.into_iter())
+            .filter(|i| i.action == Action::NextLayout)
+            .map(|i| i.level)
+            .collect();
+        assert_eq!(clash, [Level::Warn]);
     }
 
     #[test]
@@ -5172,11 +5386,13 @@ outer_gap = 4
         assert_eq!(t.scroll_width_presets, d.scroll_width_presets);
         assert_eq!(t.scroll_height_presets, d.scroll_height_presets);
         assert_eq!(t.scroll_center, d.scroll_center);
+        assert_eq!(t.scroll_move, d.scroll_move);
         assert_eq!(t.tab_bar_height, d.tab_bar_height);
         assert_eq!(t.key_cycle_width, d.key_cycle_width);
         assert_eq!(t.key_center_column, d.key_center_column);
         assert_eq!(t.key_consume_left, d.key_consume_left);
         assert_eq!(t.key_consume_right, d.key_consume_right);
+        assert_eq!(t.key_cycle_layout, d.key_cycle_layout);
         assert_eq!(t.key_fill_desktop, d.key_fill_desktop);
     }
 
@@ -5541,6 +5757,7 @@ outer_gap = 4
             "islands",
             "win",
             "dot",
+            "stack",
             "F2",
         ];
         let base = parse_pair(DEFAULT_CONFIG, DEFAULT_NAVBAR);
@@ -5840,7 +6057,9 @@ floating = true"
             live: true,
             ..ReloadGroups::default()
         };
-        let keys: [fn(&mut Config); 4] = [
+        let keys: [fn(&mut Config); 6] = [
+            |c| c.scroll_move = "stack".into(),
+            |c| c.key_cycle_layout = 0x51,
             |c| c.key_cycle_width = 0x51,
             |c| c.key_center_column = 0x51,
             |c| c.key_consume_left = 0x51,

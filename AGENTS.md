@@ -42,10 +42,13 @@ single Rust `.exe` with no installer and no required config. Core hooks:
 
 - **Alt + left-drag** — move any window from anywhere on it (no title bar needed).
 - **Alt + right-drag** — resize from the nearest corner (red bracket marker).
-- **Tiling** — `dwindle` (spiral, default), `master`, `columns`, `grid`,
-  `monocle`, or Niri-style `scrolling` (column strip, off-screen columns
-  parked outside the virtual screen, tabbed columns).
-  Layout is per monitor (`monitor_layouts`).
+- **Tiling** — `dwindle` (spiral, default), `master`, `columns`, `rows`, `grid`,
+  `monocle`, Niri-style `scrolling` (column strip, off-screen columns parked
+  outside the virtual screen, tabbed columns), `mosaic` (GNOME-style natural-size
+  centred cluster), or `floating` (Astur places nothing on that workspace).
+  Layout is per monitor (`monitor_layouts`), per workspace (`workspace_layouts`),
+  or switched at runtime on the active workspace (`key_cycle_layout`, default
+  `Y` / `Shift+Y`; bar `next_layout` / `previous_layout`).
 - **Up to 20 virtual workspaces** (`MAX_WORKSPACES`), shared or per-monitor.
 - **Per-monitor status bar** (workspace pills, title, clock, CPU/RAM/battery,
   keyboard language, disk, uptime, custom command text, music buttons, logo;
@@ -339,3 +342,41 @@ positives, and `4288a7c` (README Star History). All reviewed; none adopted.
 The diffs were read as combined patches kept in `.git/upstream-review/`
 (untracked by design, gone with a fresh clone); regenerate them from
 `git format-patch 3d9f06f..upstream/main` rather than trusting that folder.
+
+**2026-12-02, upstream 2.5.0 (`0fc38f4`, PR #43) and `feat/3.0` (`f365405`)** —
+5 commits on `upstream/main` past `a0720ec` (v2.4.2): `78b97fe` (YASB monitor
+names & per-workspace layout), `9e09195` (scrolling vertical, rows, per-edge /
+per-monitor outer gaps, `scroll_move`, per-workspace runtime layout, glide
+velocity preservation, `ColdCache::epoch`), `73ccb33` (mosaic & floating
+layouts, `key_cycle_layout`), and review fixes `b011c08` + `9beb6d8`. Selectively
+ported on top of v2.8.5:
+
+- **Adopted:** `rows`, `mosaic` and `floating` layouts; per-workspace runtime
+  layout switch (`Workspace.layout: Option<&'static str>`, keeping our `Alt+E`
+  `Workspace.maximized` untouched); `key_cycle_layout` (`Y` / `+Shift`, free in
+  our RAlt keymap), `previous_layout` bar action, `workspace_next` /
+  `workspace_prev` extra hotkeys, `promote_master` IPC verb; `outer_gap` 4-value
+  CSS form (`outer_gap_extra`) and `monitor_outer_gaps` (computed via
+  `Manager::tile_area`); `scroll_move = column | stack`, horizontal short-strip
+  centring, `drop_zone` gap-between-columns & inactive-tab tie-breaker,
+  `scroll_wheel_steps` swipe cooldown & remainder carry, `Cmd::ScrollWheel` no
+  cursor warp unless `focus_follows_mouse`, `unpark_window` sliver rescue
+  (`mostly_outside`); bugfixes (`grid_cells` < 1 px stack guard, Aero Snap
+  maximize drag-end guard, native drag float re-homing, glide `motion_ease` /
+  `motion_slope` / `reaim_slope` velocity preservation + step-before-slope fix,
+  `ColdCache::epoch`, `sysmenu_exec` restart failure keeping Astur running);
+  `tools/gen_schema.py` + `tools/astur_settings.py` schema regeneration.
+- **Skipped (deliberately not adopted):**
+  - **YASB (`78b97fe`)** — owner chose not to port YASB updates (`yasb.rs` only
+    got `natural: HashMap::new()` in its unit test helper for `Manager`).
+  - **`scrolling_vertical`** — skipped by scope; only horizontal `scrolling` is
+    kept. Premise to watch: portrait monitor users wanting a vertical strip.
+  - **`scroll_peek` (sliver parking / `PeekClick`)** — incompatible with this
+    fork's multi-monitor scrolling design, which intentionally leaves bleeding
+    columns peeking and tucks them behind neighbour monitors via
+    `plan_overhang_sinks` (v2.8.4).
+  - **`%APPDATA%\Astur` config folder migration (`config_folder`)** — skipped;
+    this fork stays on `~/.astur/` with `tools/astur_settings.py`.
+  - **`upstream/feat/3.0` (`f365405`, RSB status bar)** — experimental upstream
+    branch replacing the Win32 bar with a Rust sidecar; not merged upstream and
+    not adopted.
