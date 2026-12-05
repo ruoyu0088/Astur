@@ -26,6 +26,9 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 [dependencies.windows]
 version = "0.58"
 features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",

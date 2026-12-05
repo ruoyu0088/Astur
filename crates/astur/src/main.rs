@@ -77,7 +77,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED,
+    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, SetConsoleCtrlHandler, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
@@ -109,11 +109,12 @@ use windows::Win32::System::Shutdown::{
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, GetLastInputInfo, SendInput, ToUnicode, TrackMouseEvent, INPUT,
-    INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    LASTINPUTINFO, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_CONTROL,
-    VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RBUTTON,
-    VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetKeyState, GetLastInputInfo, MapVirtualKeyW, SendInput, ToUnicode,
+    TrackMouseEvent, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, LASTINPUTINFO, MAPVK_VK_TO_VSC, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY,
+    VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LEFT,
+    VK_LMENU, VK_LSHIFT, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory,
@@ -3783,6 +3784,33 @@ static STAT_MUTE: AtomicBool = AtomicBool::new(false);
 static MEDIA_TEXT: Mutex<String> = Mutex::new(String::new());
 static MEDIA_ON: AtomicBool = AtomicBool::new(false);
 static MEDIA_PRESENT: AtomicBool = AtomicBool::new(false);
+static MEDIA_HWND: AtomicIsize = AtomicIsize::new(0);
+static MEDIA_PLAYERS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| {
+    Mutex::new(
+        config::DEFAULT_MEDIA_PLAYERS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    )
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaControlAction {
+    PlayPause,
+    Next,
+    Prev,
+}
+
+struct MediaControlReq {
+    action: MediaControlAction,
+    mode: config::MediaControlMode,
+    players: Vec<String>,
+    hwnd: isize,
+}
+
+static MEDIA_CTL_Q: LazyLock<Mutex<VecDeque<MediaControlReq>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+static MEDIA_CTL_CV: LazyLock<Condvar> = LazyLock::new(Condvar::new);
 // The disk and custom widgets' values, filled by slow_worker (its own thread:
 // a dead network share can block GetDiskFreeSpaceExW and a command can run
 // for seconds, neither of which may stall the stats worker's volume
@@ -14120,6 +14148,9 @@ unsafe fn run_action(mgr: &mut Manager, action: &str, argument: &str) {
         "launcher" => open_launcher_popup(),
         "system_menu" => open_system_popup(),
         "layout_menu" => open_layout_popup(mgr, mgr.focused_mon),
+        "media_play_pause" => queue_media_control(mgr, MediaControlAction::PlayPause),
+        "media_next" => queue_media_control(mgr, MediaControlAction::Next),
+        "media_prev" => queue_media_control(mgr, MediaControlAction::Prev),
         "reload" => reload_config_now(),
         _ => {}
     }
@@ -14127,13 +14158,13 @@ unsafe fn run_action(mgr: &mut Manager, action: &str, argument: &str) {
 
 /// A bar click (Cmd::BarAction): widget `wgt`'s action for `button` from
 /// the config (the music buttons' are fixed), run here on the manager. The
-/// shell's own flyouts (calendar, quick settings, keyboard language) and
-/// the media keys are their Windows shortcuts, sent as input; Settings
-/// pages are ms-settings: URIs through `launch`; the rest is `run_action`.
+/// shell's own flyouts (calendar, quick settings, keyboard language) are their
+/// Windows shortcuts sent as input; media actions are routed asynchronously to
+/// the targeted player (SMTC / WM_APPCOMMAND / window key, no global hotkeys);
+/// Settings pages are ms-settings: URIs through `launch`; the rest is
+/// `run_action`.
 unsafe fn run_bar_action(mgr: &mut Manager, hmon: isize, wgt: u8, button: u8, sub: u8) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        VK_A, VK_D, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_N,
-    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_D, VK_LWIN, VK_N};
     let Some(&name) = config::BAR_WIDGETS.get(wgt as usize) else {
         return;
     };
@@ -14155,9 +14186,9 @@ unsafe fn run_bar_action(mgr: &mut Manager, hmon: isize, wgt: u8, button: u8, su
         "calendar" => send_chord(&[VK_LWIN, VK_MENU, VK_D]),
         "quick_settings" => send_chord(&[VK_LWIN, VK_A]),
         "next_input" => send_chord(&[VK_LWIN, VK_SPACE]),
-        "media_play_pause" => send_chord(&[VK_MEDIA_PLAY_PAUSE]),
-        "media_next" => send_chord(&[VK_MEDIA_NEXT_TRACK]),
-        "media_prev" => send_chord(&[VK_MEDIA_PREV_TRACK]),
+        "media_play_pause" => queue_media_control(mgr, MediaControlAction::PlayPause),
+        "media_next" => queue_media_control(mgr, MediaControlAction::Next),
+        "media_prev" => queue_media_control(mgr, MediaControlAction::Prev),
         "mute" => {
             toggle_mute();
             bars_repaint();
@@ -17438,55 +17469,385 @@ unsafe fn volume_apply_pending() {
     }
 }
 
-unsafe fn media_poll() {
-    const PLAYERS: &[&str] = &[
-        "spotify.exe",
-        "vlc.exe",
-        "music.ui.exe",
-        "wmplayer.exe",
-        "foobar2000.exe",
-        "musicbee.exe",
-        "MusicPlayer2.exe",
-    ];
-    let handles = MANAGED.lock().unwrap().clone();
-    let mut found = String::new();
-    let mut present = false;
-    for h in handles {
-        let hwnd = hwnd_from(h);
-        let Some(exe) = window_exe(hwnd) else {
-            continue;
-        };
-        let name = std::path::Path::new(&exe)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if !PLAYERS
-            .iter()
-            .any(|player| player.eq_ignore_ascii_case(name))
-        {
-            continue;
+/// Does executable filename `exe_name` match configured `player` (case-
+/// insensitive, accepting with or without `.exe`)? Pure.
+fn media_exe_matches(exe_name: &str, player: &str) -> bool {
+    let e = exe_name.trim().to_ascii_lowercase();
+    let p = player.trim().to_ascii_lowercase();
+    if e.is_empty() || p.is_empty() {
+        return false;
+    }
+    if e == p {
+        return true;
+    }
+    let es = e.strip_suffix(".exe").unwrap_or(&e);
+    let ps = p.strip_suffix(".exe").unwrap_or(&p);
+    !es.is_empty() && es == ps
+}
+
+/// Does a Windows SMTC `SourceAppUserModelId` match configured `player`?
+/// Handles bare exe names (`MusicPlayer2.exe`), full paths, and Store/UWP
+/// AUMIDs (`SpotifyAB.SpotifyMusic_...!Spotify`, `Microsoft.ZuneMusic_...!`).
+/// Pure.
+fn smtc_app_matches(aumid: &str, player: &str) -> bool {
+    let a = aumid.trim().to_ascii_lowercase();
+    let p = player.trim().to_ascii_lowercase();
+    if a.is_empty() || p.is_empty() {
+        return false;
+    }
+    let base = a.rsplit(['\\', '/']).next().unwrap_or(&a);
+    if media_exe_matches(base, &p) {
+        return true;
+    }
+    let stem = p.strip_suffix(".exe").unwrap_or(&p);
+    if stem.is_empty() {
+        return false;
+    }
+    if a == stem {
+        return true;
+    }
+    if let Some((pkg, app)) = a.split_once('!') {
+        if media_exe_matches(app, &p) {
+            return true;
         }
-        present = true;
-        let mut title = window_title(hwnd);
-        for suffix in [
-            " - VLC media player",
-            " - Windows Media Player",
-            " - MusicPlayer2",
-        ] {
-            if let Some(value) = title.strip_suffix(suffix) {
-                title = value.to_string();
-            }
-        }
-        if !title.is_empty()
-            && !title.eq_ignore_ascii_case("spotify")
-            && !title.eq_ignore_ascii_case("spotify premium")
+        let pkg_name = pkg.split('_').next().unwrap_or(pkg);
+        if pkg_name == stem
+            || pkg_name.starts_with(&format!("{stem}."))
+            || pkg_name.ends_with(&format!(".{stem}"))
+            || pkg_name.contains(&format!(".{stem}."))
         {
-            found = title;
-            break;
+            return true;
+        }
+        if stem == "music.ui"
+            && (pkg_name == "microsoft.zunemusic" || pkg_name == "microsoft.media.player")
+        {
+            return true;
         }
     }
-    MEDIA_PRESENT.store(present, Ordering::Relaxed);
-    *MEDIA_TEXT.lock().unwrap() = found;
+    false
+}
+
+/// Strip known player suffixes from a window title and drop bare idle titles.
+/// Pure.
+fn clean_media_title(raw: &str) -> String {
+    let mut title = raw.trim().to_string();
+    for suffix in [
+        " - VLC media player",
+        " - Windows Media Player",
+        " - MusicPlayer2",
+    ] {
+        if let Some(value) = title.strip_suffix(suffix) {
+            title = value.trim().to_string();
+        }
+    }
+    if title.eq_ignore_ascii_case("spotify")
+        || title.eq_ignore_ascii_case("spotify premium")
+        || title.eq_ignore_ascii_case("musicplayer2")
+    {
+        return String::new();
+    }
+    title
+}
+
+/// Priority index of `exe_name` in `players` (0 = highest priority). Pure.
+fn media_player_rank(exe_name: &str, players: &[String]) -> Option<usize> {
+    players
+        .iter()
+        .position(|player| media_exe_matches(exe_name, player))
+}
+
+/// Standard Win32 `WM_APPCOMMAND` message and media command IDs.
+const WM_APPCOMMAND: u32 = 0x0319;
+const APPCOMMAND_MEDIA_NEXTTRACK: usize = 11;
+const APPCOMMAND_MEDIA_PREVIOUSTRACK: usize = 12;
+const APPCOMMAND_MEDIA_PLAY_PAUSE: usize = 14;
+
+fn media_appcommand(action: MediaControlAction) -> usize {
+    match action {
+        MediaControlAction::PlayPause => APPCOMMAND_MEDIA_PLAY_PAUSE,
+        MediaControlAction::Next => APPCOMMAND_MEDIA_NEXTTRACK,
+        MediaControlAction::Prev => APPCOMMAND_MEDIA_PREVIOUSTRACK,
+    }
+}
+
+/// Build `(WM_KEYDOWN, WM_KEYUP)` lParam values for posting a targeted key to
+/// a player window. Pure.
+fn key_msg_lparams(vk: u32, scan: u32) -> (isize, isize) {
+    let ext = matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0xB0..=0xB3);
+    let base = 1u32 | ((scan & 0xFF) << 16) | if ext { 1 << 24 } else { 0 };
+    let up = base | (1 << 30) | (1 << 31);
+    (base as isize, up as isize)
+}
+
+/// Find the highest-priority player window matching `players`, returning
+/// `(hwnd, cleaned_title)`. Checks Astur's managed windows first (all
+/// workspaces, including hidden ones), then falls back to top-level windows so
+/// players minimized to the system tray remain controllable.
+unsafe fn find_media_player_window(players: &[String]) -> Option<(isize, String)> {
+    if players.is_empty() {
+        return None;
+    }
+    let mut pid_exes: HashMap<u32, Option<String>> = HashMap::new();
+    let exe_name_for = |hwnd: HWND, cache: &mut HashMap<u32, Option<String>>| -> Option<String> {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        cache
+            .entry(pid)
+            .or_insert_with(|| {
+                window_exe(hwnd).and_then(|exe| {
+                    std::path::Path::new(&exe)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_string)
+                })
+            })
+            .clone()
+    };
+
+    let mut best: Option<(usize, bool, isize, String)> = None;
+    let consider = |hwnd: HWND,
+                    cache: &mut HashMap<u32, Option<String>>,
+                    best: &mut Option<(usize, bool, isize, String)>| {
+        let Some(name) = exe_name_for(hwnd, cache) else {
+            return;
+        };
+        let Some(rank) = media_player_rank(&name, players) else {
+            return;
+        };
+        // Skip already-beaten ranks before reading the window title.
+        if let Some((best_rank, best_has_title, _, _)) = best {
+            if rank > *best_rank || (rank == *best_rank && *best_has_title) {
+                return;
+            }
+        }
+        let title = clean_media_title(&window_title(hwnd));
+        let has_title = !title.is_empty();
+        let better = match best {
+            None => true,
+            Some((best_rank, best_has_title, _, _)) => {
+                rank < *best_rank || (rank == *best_rank && has_title && !*best_has_title)
+            }
+        };
+        if better {
+            *best = Some((rank, has_title, hwnd.0 as isize, title));
+        }
+    };
+
+    // Pass 1: managed windows across every workspace.
+    let handles = MANAGED.lock().unwrap().clone();
+    for h in handles {
+        consider(hwnd_from(h), &mut pid_exes, &mut best);
+    }
+    if let Some((_, _, h, title)) = best {
+        return Some((h, title));
+    }
+
+    // Pass 2: fallback to top-level unowned non-tool windows (e.g. player
+    // minimized to the system tray and therefore absent from MANAGED).
+    let mut top: Vec<HWND> = Vec::new();
+    unsafe extern "system" fn collect_top(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let out = &mut *(lparam.0 as *mut Vec<HWND>);
+        let owner = GetWindow(hwnd, GW_OWNER).unwrap_or(HWND(std::ptr::null_mut()));
+        if owner.0.is_null() {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW.0) == 0 {
+                out.push(hwnd);
+            }
+        }
+        BOOL(1)
+    }
+    let _ = EnumWindows(
+        Some(collect_top),
+        LPARAM(&mut top as *mut Vec<HWND> as isize),
+    );
+    for hwnd in top {
+        consider(hwnd, &mut pid_exes, &mut best);
+    }
+    best.map(|(_, _, h, title)| (h, title))
+}
+
+unsafe fn media_poll() {
+    let players = MEDIA_PLAYERS.lock().unwrap().clone();
+    if let Some((h, title)) = find_media_player_window(&players) {
+        MEDIA_HWND.store(h, Ordering::Relaxed);
+        MEDIA_PRESENT.store(true, Ordering::Relaxed);
+        *MEDIA_TEXT.lock().unwrap() = title;
+    } else {
+        MEDIA_HWND.store(0, Ordering::Relaxed);
+        MEDIA_PRESENT.store(false, Ordering::Relaxed);
+        MEDIA_TEXT.lock().unwrap().clear();
+    }
+}
+
+/// Queue a targeted media control action for `media_control_worker` (never
+/// blocks the manager thread, and never sends global hotkeys).
+fn queue_media_control(mgr: &Manager, action: MediaControlAction) {
+    let mode_str = match action {
+        MediaControlAction::PlayPause => &mgr.cfg.media_play_pause_key,
+        MediaControlAction::Next => &mgr.cfg.media_next_key,
+        MediaControlAction::Prev => &mgr.cfg.media_prev_key,
+    };
+    let req = MediaControlReq {
+        action,
+        mode: config::parse_media_control(mode_str),
+        players: mgr.cfg.effective_media_players(),
+        hwnd: MEDIA_HWND.load(Ordering::Relaxed),
+    };
+    MEDIA_CTL_Q.lock().unwrap().push_back(req);
+    MEDIA_CTL_CV.notify_one();
+}
+
+/// Send a media action directly to the highest-priority Windows SMTC session
+/// matching `players`. Must run on an MTA thread (WinRT `IAsyncOperation::get`).
+fn smtc_send(action: MediaControlAction, players: &[String]) -> bool {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
+    let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
+        log_debug!("media SMTC: RequestAsync failed");
+        return false;
+    };
+    let Ok(mgr) = op.get() else {
+        log_debug!("media SMTC: session manager unavailable");
+        return false;
+    };
+    let Ok(sessions) = mgr.GetSessions() else {
+        return false;
+    };
+    let Ok(count) = sessions.Size() else {
+        return false;
+    };
+    let mut list = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        if let Ok(s) = sessions.GetAt(i) {
+            if let Ok(aumid) = s.SourceAppUserModelId() {
+                list.push((aumid.to_string(), s));
+            }
+        }
+    }
+    for player in players {
+        if let Some((aumid, session)) = list.iter().find(|(a, _)| smtc_app_matches(a, player)) {
+            let res = match action {
+                MediaControlAction::PlayPause => {
+                    session.TryTogglePlayPauseAsync().and_then(|o| o.get())
+                }
+                MediaControlAction::Next => session.TrySkipNextAsync().and_then(|o| o.get()),
+                MediaControlAction::Prev => session.TrySkipPreviousAsync().and_then(|o| o.get()),
+            };
+            match res {
+                Ok(true) => {
+                    log_debug!("media {action:?}: SMTC ok ({aumid})");
+                    return true;
+                }
+                Ok(false) => {
+                    log_debug!("media {action:?}: SMTC refused ({aumid})");
+                }
+                Err(e) => {
+                    log_debug!("media {action:?}: SMTC error ({aumid}): {e}");
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Post a targeted `WM_APPCOMMAND` directly to `hwnd` (async, never waits).
+unsafe fn post_media_appcommand(hwnd: HWND, action: MediaControlAction) -> bool {
+    let cmd = media_appcommand(action);
+    let ok = PostMessageW(
+        hwnd,
+        WM_APPCOMMAND,
+        WPARAM(hwnd.0 as usize),
+        LPARAM((cmd << 16) as isize),
+    )
+    .is_ok();
+    log_debug!(
+        "media {action:?}: WM_APPCOMMAND cmd={cmd} hwnd={:#x} ok={ok}",
+        hwnd.0 as usize
+    );
+    ok
+}
+
+/// Post a targeted single key down/up directly to `hwnd` (not a global hotkey).
+unsafe fn post_media_window_key(hwnd: HWND, vk: u32) -> bool {
+    let scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    let (down_lp, up_lp) = key_msg_lparams(vk, scan);
+    let ok1 = PostMessageW(hwnd, WM_KEYDOWN, WPARAM(vk as usize), LPARAM(down_lp)).is_ok();
+    let ok2 = PostMessageW(hwnd, WM_KEYUP, WPARAM(vk as usize), LPARAM(up_lp)).is_ok();
+    log_debug!(
+        "media key vk={vk:#x} hwnd={:#x} ok={}",
+        hwnd.0 as usize,
+        ok1 && ok2
+    );
+    ok1 && ok2
+}
+
+/// Dedicated MTA worker that executes targeted media control requests (SMTC,
+/// WM_APPCOMMAND, or posted window key) without blocking the manager or hooks.
+fn media_control_worker() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    loop {
+        let req = {
+            let mut q = MEDIA_CTL_Q.lock().unwrap();
+            loop {
+                if EXITING.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(r) = q.pop_front() {
+                    break r;
+                }
+                q = MEDIA_CTL_CV.wait(q).unwrap();
+            }
+        };
+        unsafe {
+            let resolve_hwnd = || -> Option<HWND> {
+                if req.hwnd != 0 {
+                    let h = hwnd_from(req.hwnd);
+                    if IsWindow(h).as_bool() {
+                        return Some(h);
+                    }
+                }
+                find_media_player_window(&req.players).map(|(h, _)| {
+                    MEDIA_HWND.store(h, Ordering::Relaxed);
+                    hwnd_from(h)
+                })
+            };
+            match req.mode {
+                config::MediaControlMode::Auto => {
+                    if !smtc_send(req.action, &req.players) {
+                        if let Some(hwnd) = resolve_hwnd() {
+                            let _ = post_media_appcommand(hwnd, req.action);
+                        } else {
+                            log_debug!(
+                                "media {:?}: no matching SMTC session or window",
+                                req.action
+                            );
+                        }
+                    }
+                }
+                config::MediaControlMode::Smtc => {
+                    let _ = smtc_send(req.action, &req.players);
+                }
+                config::MediaControlMode::AppCommand => {
+                    if let Some(hwnd) = resolve_hwnd() {
+                        let _ = post_media_appcommand(hwnd, req.action);
+                    } else {
+                        log_debug!("media {:?}: no matching player window", req.action);
+                    }
+                }
+                config::MediaControlMode::WindowKey(vk) => {
+                    if let Some(hwnd) = resolve_hwnd() {
+                        let _ = post_media_window_key(hwnd, vk);
+                    } else {
+                        log_debug!("media {:?}: no matching player window for key", req.action);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Poll CPU / RAM / battery into the STAT_* atomics every ~2s for the bar's
@@ -17599,6 +17960,7 @@ fn stats_worker() {
             } else {
                 MEDIA_TEXT.lock().unwrap().clear();
                 MEDIA_PRESENT.store(false, Ordering::Relaxed);
+                MEDIA_HWND.store(0, Ordering::Relaxed);
             }
         }
         next_poll = Instant::now() + std::time::Duration::from_millis(2000);
@@ -21137,6 +21499,7 @@ fn apply_bar_statics(cfg: &Config) {
     NET_ON.store(cfg.bar_show_net, Ordering::Relaxed);
     VOL_ON.store(cfg.bar_show_volume, Ordering::Relaxed);
     let want_media = cfg.media_enabled && (cfg.bar_show_media || bar_shows(cfg, "media_controls"));
+    *MEDIA_PLAYERS.lock().unwrap() = cfg.effective_media_players();
     MEDIA_ON.store(want_media, Ordering::Relaxed);
     STATS_ON.store(
         cfg.bar_show_cpu
@@ -21150,6 +21513,7 @@ fn apply_bar_statics(cfg: &Config) {
     if !want_media {
         MEDIA_TEXT.lock().unwrap().clear();
         MEDIA_PRESENT.store(false, Ordering::Relaxed);
+        MEDIA_HWND.store(0, Ordering::Relaxed);
     }
     let listed = |w: &str| bar_shows(cfg, w);
     DISK_ON.store(listed("disk"), Ordering::Relaxed);
@@ -28853,6 +29217,8 @@ fn main() {
         // Disk space and the custom command (idle unless those widgets are
         // listed): either can block, so not on the stats worker.
         spawn_named("slow-stats", slow_worker);
+        // Targeted media controls (WinRT SMTC requires MTA, off manager/hooks).
+        spawn_named("media-ctl", media_control_worker);
         // Wallpaper/state/rescue writes can involve disk/shell I/O; keep them off
         // manager/hooks.
         spawn_named("wallpaper", wallpaper_worker);
@@ -34387,5 +34753,53 @@ mod tests {
         assert_eq!(mgr.monitors[1].workspaces[0].layout, None);
         assert!(mgr.monitors[1].workspaces[0].maximized);
         assert_eq!(mgr.layout_at(1, 0), "monocle");
+    }
+
+    #[test]
+    fn targeted_media_matching_and_message_encoding() {
+        // Exe matching: case-insensitive, with or without .exe.
+        assert!(media_exe_matches("MusicPlayer2.exe", "musicplayer2.exe"));
+        assert!(media_exe_matches("MusicPlayer2.exe", "MusicPlayer2"));
+        assert!(!media_exe_matches("chrome.exe", "MusicPlayer2.exe"));
+
+        // Priority follows configured order.
+        let players = vec!["MusicPlayer2.exe".to_string(), "spotify.exe".to_string()];
+        assert_eq!(media_player_rank("MusicPlayer2.exe", &players), Some(0));
+        assert_eq!(media_player_rank("Spotify.exe", &players), Some(1));
+        assert_eq!(media_player_rank("chrome.exe", &players), None);
+
+        // SMTC AUMID matching: bare exe, full path, Store package!App.
+        assert!(smtc_app_matches("MusicPlayer2.exe", "MusicPlayer2.exe"));
+        assert!(smtc_app_matches(
+            r"D:\Tools\MusicPlayer2\MusicPlayer2.exe",
+            "MusicPlayer2.exe"
+        ));
+        assert!(smtc_app_matches(
+            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+            "spotify.exe"
+        ));
+        assert!(smtc_app_matches(
+            "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic",
+            "music.ui.exe"
+        ));
+        assert!(!smtc_app_matches("Chrome", "MusicPlayer2.exe"));
+
+        // Title cleanup strips player suffix and bare idle names.
+        assert_eq!(
+            clean_media_title("Song Title - Artist - MusicPlayer2"),
+            "Song Title - Artist"
+        );
+        assert_eq!(clean_media_title("MusicPlayer2"), "");
+        assert_eq!(clean_media_title("Spotify Premium"), "");
+
+        // Targeted message codes & key lParams.
+        assert_eq!(media_appcommand(MediaControlAction::PlayPause), 14);
+        assert_eq!(media_appcommand(MediaControlAction::Next), 11);
+        assert_eq!(media_appcommand(MediaControlAction::Prev), 12);
+        let (down_space, up_space) = key_msg_lparams(0x20, 0x39);
+        assert_eq!(down_space as u32 & (1 << 24), 0, "Space is not extended");
+        assert_eq!(up_space as u32 & (3 << 30), 3 << 30);
+        let (down_right, _) = key_msg_lparams(0x27, 0x4D);
+        assert_ne!(down_right as u32 & (1 << 24), 0, "Right is extended");
     }
 }

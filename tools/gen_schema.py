@@ -51,6 +51,12 @@ OVERRIDES = {
     ("astur", "switch_ws_monitors"): ("text", ""),
     # Accepts either one integer or four CSS-order integers (top, right, bottom, left).
     ("astur", "outer_gap"): ("text", ""),
+    # Targeted media control modes ("auto", "smtc", "appcommand", or a single
+    # window key name) - not a key-bind dropdown.
+    ("astur", "media_players"): ("list", ""),
+    ("astur", "media_play_pause_key"): ("text", ""),
+    ("astur", "media_next_key"): ("text", ""),
+    ("astur", "media_prev_key"): ("text", ""),
 }
 
 # The single-key binds: one key name each, whether it is `J` or `[`.
@@ -145,6 +151,16 @@ HELP_OVERRIDES = {
     ("astur", "hide_taskbar_hotkey"):
         "Key (with the main key) that shows the taskbar until it slides "
         "away again. Pressing it twice in a row hides it at once.",
+    ("astur", "media_play_pause_key"):
+        "How play/pause drives the matched player without global hotkeys: "
+        "auto (SMTC then targeted WM_APPCOMMAND), smtc, appcommand, or a "
+        "single key name posted directly to the player window (e.g. Space).",
+    ("astur", "media_next_key"):
+        "How next-track drives the matched player without global hotkeys: "
+        "auto, smtc, appcommand, or a single key name posted to the player window.",
+    ("astur", "media_prev_key"):
+        "How previous-track drives the matched player without global hotkeys: "
+        "auto, smtc, appcommand, or a single key name posted to the player window.",
 }
 
 

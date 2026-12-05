@@ -132,6 +132,15 @@ pub struct Config {
     pub wallpaper_dir: String,
     pub workspace_wallpapers: Vec<String>,
     pub media_enabled: bool,
+    /// Ordered list of media player executable names (case-insensitive) to
+    /// track and control. Empty falls back to `DEFAULT_MEDIA_PLAYERS`.
+    pub media_players: Vec<String>,
+    /// Targeted control mode for media play/pause, next, and previous (no
+    /// global hotkeys): "auto" (SMTC session then targeted WM_APPCOMMAND),
+    /// "smtc", "appcommand", or a single key name posted to the player window.
+    pub media_play_pause_key: String,
+    pub media_next_key: String,
+    pub media_prev_key: String,
     pub ipc_enabled: bool,
     pub ipc_pipe: String,
     /// GlazeWM-compatible workspace API for YASB, bound to IPv4 loopback only.
@@ -293,6 +302,44 @@ pub struct Config {
     /// template documents it under those keys; the WM reads it through
     /// `switch_ws_monitor_mask`.
     pub switch_ws_monitors: String,
+}
+
+/// Built-in ordered list of media player executables used when `media_players`
+/// is left empty.
+pub const DEFAULT_MEDIA_PLAYERS: &[&str] = &[
+    "MusicPlayer2.exe",
+    "spotify.exe",
+    "vlc.exe",
+    "music.ui.exe",
+    "wmplayer.exe",
+    "foobar2000.exe",
+    "musicbee.exe",
+];
+
+/// How navbar media controls drive the matched player (always targeted, never
+/// global hotkeys).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaControlMode {
+    Auto,
+    Smtc,
+    AppCommand,
+    WindowKey(u32),
+}
+
+/// Parse a `media_*_key` setting into a `MediaControlMode`.
+pub fn parse_media_control(s: &str) -> MediaControlMode {
+    let t = s.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+        MediaControlMode::Auto
+    } else if t.eq_ignore_ascii_case("smtc") {
+        MediaControlMode::Smtc
+    } else if t.eq_ignore_ascii_case("appcommand") {
+        MediaControlMode::AppCommand
+    } else if let Some(vk) = key_to_vk(t) {
+        MediaControlMode::WindowKey(vk)
+    } else {
+        MediaControlMode::Auto
+    }
 }
 
 /// Widget names accepted in the navbar `left` / `center` / `right` zone lists.
@@ -1314,6 +1361,13 @@ impl Config {
             wallpaper_dir: String::new(),
             workspace_wallpapers: Vec::new(),
             media_enabled: false,
+            media_players: DEFAULT_MEDIA_PLAYERS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            media_play_pause_key: "auto".to_string(),
+            media_next_key: "auto".to_string(),
+            media_prev_key: "auto".to_string(),
             ipc_enabled: false,
             ipc_pipe: "astur".to_string(),
             yasb_enabled: false,
@@ -1530,6 +1584,19 @@ impl Config {
             .get(index)
             .and_then(|g| parse_gaps(g))
             .unwrap_or_else(|| self.outer_gaps())
+    }
+
+    /// Configured media player executables in priority order, falling back to
+    /// `DEFAULT_MEDIA_PLAYERS` when `media_players` is empty.
+    pub fn effective_media_players(&self) -> Vec<String> {
+        if self.media_players.is_empty() {
+            DEFAULT_MEDIA_PLAYERS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        } else {
+            self.media_players.clone()
+        }
     }
 
     /// What clicking `widget` with `button` (0 left, 1 right, 2 middle)
@@ -1956,6 +2023,17 @@ wallpaper_dir =
 # One wallpaper path per workspace, separated by ;;. Empty positions do nothing.
 workspace_wallpapers =
 media_enabled = false
+# Ordered list of media player executables to track and control (comma or space
+# separated, case-insensitive). Empty uses the built-in list.
+media_players = MusicPlayer2.exe, spotify.exe, vlc.exe, music.ui.exe, wmplayer.exe, foobar2000.exe, musicbee.exe
+# How navbar media controls drive the matched player (no global hotkeys):
+#   auto        targeted Windows SMTC session, else WM_APPCOMMAND to the window
+#   smtc        targeted Windows SMTC session only
+#   appcommand  targeted WM_APPCOMMAND to the player window only
+#   <key>       a single key name (e.g. Space, Left, Right) posted to the window
+media_play_pause_key = auto
+media_next_key = auto
+media_prev_key = auto
 persist_state = true
 # Diagnostics log at %USERPROFILE%\\.astur\\astur.log (rotates at 1 MB).
 #   off   = write nothing
@@ -2465,6 +2543,34 @@ fn parse_list(v: &str) -> Vec<String> {
         .collect()
 }
 
+/// Parse `media_players`: comma/semicolon-separated when either separator is
+/// present (preserving spaces inside exe names), else whitespace-separated.
+fn parse_media_players(v: &str) -> Vec<String> {
+    if v.contains(',') || v.contains(';') {
+        parse_list(v)
+    } else {
+        v.split_whitespace().map(str::to_string).collect()
+    }
+}
+
+/// Validate and normalize a `media_*_key` value: empty or "auto"/"smtc"/
+/// "appcommand", or a single valid `key_to_vk` name. Unknown values return None
+/// so the parser keeps the previous setting.
+fn normalize_media_control(v: &str) -> Option<String> {
+    let t = v.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+        Some("auto".to_string())
+    } else if t.eq_ignore_ascii_case("smtc") {
+        Some("smtc".to_string())
+    } else if t.eq_ignore_ascii_case("appcommand") {
+        Some("appcommand".to_string())
+    } else if key_to_vk(t).is_some() {
+        Some(t.to_string())
+    } else {
+        None
+    }
+}
+
 /// Ordered slots preserve empty positions. `;;` is preferred because Windows
 /// paths may contain commas; comma remains accepted for older configs.
 fn parse_slots(v: &str) -> Vec<String> {
@@ -2735,6 +2841,14 @@ const KEY_NAMES: &[(&str, u32)] = &[
     ("/", 0xBF),
     ("Backslash", 0xDC),
     ("\\", 0xDC),
+    ("MediaNext", 0xB0),
+    ("MEDIA_NEXT", 0xB0),
+    ("MediaPrev", 0xB1),
+    ("MEDIA_PREV", 0xB1),
+    ("MediaStop", 0xB2),
+    ("MEDIA_STOP", 0xB2),
+    ("MediaPlayPause", 0xB3),
+    ("MEDIA_PLAY_PAUSE", 0xB3),
 ];
 
 /// Map a key name ("1", "Q", "F3", "Space", "Left", "[") to its Win32
@@ -3342,6 +3456,22 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             }
             "wallpaper_dir" => c.wallpaper_dir = v.to_string(),
             "media_enabled" => c.media_enabled = parse_bool(v),
+            "media_players" => c.media_players = parse_media_players(v),
+            "media_play_pause_key" => {
+                if let Some(m) = normalize_media_control(v) {
+                    c.media_play_pause_key = m;
+                }
+            }
+            "media_next_key" => {
+                if let Some(m) = normalize_media_control(v) {
+                    c.media_next_key = m;
+                }
+            }
+            "media_prev_key" => {
+                if let Some(m) = normalize_media_control(v) {
+                    c.media_prev_key = m;
+                }
+            }
             "ipc_enabled" => c.ipc_enabled = parse_bool(v),
             "yasb_enabled" => c.yasb_enabled = parse_bool(v),
             "yasb_port" => {
@@ -3938,6 +4068,10 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         wallpaper_dir,
         workspace_wallpapers,
         media_enabled,
+        media_players,
+        media_play_pause_key,
+        media_next_key,
+        media_prev_key,
         ipc_enabled,
         ipc_pipe,
         yasb_enabled,
@@ -4094,7 +4228,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(bar: bar_floating, bar_margin, bar_radius, bar_autohide, bar_wheel_ws);
     diff!(bar: bar_show_title, bar_show_clock, bar_clock_24h, bar_show_layout, bar_show_date);
     diff!(bar: bar_show_cpu, bar_show_mem, bar_show_battery, bar_show_net, bar_show_volume);
-    diff!(bar: bar_show_apps, bar_show_media, media_enabled, bar_left, bar_center, bar_right);
+    diff!(bar: bar_show_apps, bar_show_media, media_enabled, media_players, bar_left, bar_center, bar_right);
     diff!(bar: bar_bg, bar_fg, bar_accent, bar_focus_border, bar_inactive, theme, bar_hide_empty);
     diff!(bar: bar_widget_gap, bar_icon_size, bar_workspace_width, bar_icon_mode);
     diff!(bar: bar_show_tooltips, bar_show_app_labels, bar_date_format, bar_clock_format);
@@ -4133,6 +4267,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: yasb_enabled, yasb_port);
     diff!(live: persist_state, log_level, unknown_keys, extra_hotkeys, window_rules);
     diff!(live: hide_taskbar, hide_taskbar_hotkey);
+    diff!(live: media_play_pause_key, media_next_key, media_prev_key);
     diff!(live: ignore_classes, float_classes, key_focus_next, key_focus_prev);
     diff!(live: key_shrink_master, key_grow_master, key_promote_master);
     diff!(live: key_toggle_tiling, key_toggle_float, key_close_window, key_minimize_window);
@@ -6506,5 +6641,72 @@ floating = true"
             parse_text("custom_interval = 99999").bar_custom_interval,
             3600
         );
+    }
+
+    #[test]
+    fn media_players_and_control_modes_parse_and_validate() {
+        let def = default_config();
+        assert_eq!(def.media_players, Config::defaults().media_players);
+        assert_eq!(def.media_play_pause_key, "auto");
+        assert_eq!(def.media_next_key, "auto");
+        assert_eq!(def.media_prev_key, "auto");
+
+        // Comma- and whitespace-separated player lists; empty falls back.
+        let c = parse_text("media_players = MusicPlayer2.exe, foobar2000.exe");
+        assert_eq!(
+            c.effective_media_players(),
+            vec!["MusicPlayer2.exe", "foobar2000.exe"]
+        );
+        let c = parse_text("media_players = MusicPlayer2.exe vlc.exe");
+        assert_eq!(
+            c.effective_media_players(),
+            vec!["MusicPlayer2.exe", "vlc.exe"]
+        );
+        let c = parse_text("media_players = ");
+        assert!(c.media_players.is_empty());
+        assert_eq!(
+            c.effective_media_players().len(),
+            DEFAULT_MEDIA_PLAYERS.len()
+        );
+
+        // Control modes: built-ins, single window keys, empty -> auto, invalid kept.
+        assert_eq!(parse_media_control("auto"), MediaControlMode::Auto);
+        assert_eq!(parse_media_control("SMTC"), MediaControlMode::Smtc);
+        assert_eq!(
+            parse_media_control("appcommand"),
+            MediaControlMode::AppCommand
+        );
+        assert_eq!(
+            parse_media_control("Space"),
+            MediaControlMode::WindowKey(0x20)
+        );
+        assert_eq!(
+            parse_media_control("Right"),
+            MediaControlMode::WindowKey(0x27)
+        );
+        assert_eq!(
+            parse_media_control("Left"),
+            MediaControlMode::WindowKey(0x25)
+        );
+        assert_eq!(
+            parse_media_control("MediaPlayPause"),
+            MediaControlMode::WindowKey(0xB3)
+        );
+
+        let c = parse_text(
+            "media_play_pause_key = Space\n\
+             media_next_key = smtc\n\
+             media_prev_key = appcommand\n",
+        );
+        assert_eq!(c.media_play_pause_key, "Space");
+        assert_eq!(c.media_next_key, "smtc");
+        assert_eq!(c.media_prev_key, "appcommand");
+
+        // Unknown value does not overwrite a valid mode.
+        let c = parse_text("media_play_pause_key = Space\nmedia_play_pause_key = bogus_key_name\n");
+        assert_eq!(c.media_play_pause_key, "Space");
+        // Empty resets to auto.
+        let c = parse_text("media_play_pause_key = Space\nmedia_play_pause_key =\n");
+        assert_eq!(c.media_play_pause_key, "auto");
     }
 }

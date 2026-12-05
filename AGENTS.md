@@ -237,6 +237,11 @@ queues. Keep it that way — do not move work onto the hooks (main thread).
   widget's free space (30 s) and the custom widget's command (its own
   interval, killed after 5 s); both can block, so never on the stats worker.
   Idle unless those widgets are listed.
+- **Media control worker** (`media_control_worker`, thread "media-ctl") — MTA
+  COM thread (`COINIT_MULTITHREADED`) that runs targeted media controls
+  (Windows SMTC session matched against `media_players`, targeted
+  `WM_APPCOMMAND`, or targeted posted window key; never global hotkeys or
+  blocking the manager/hooks).
 - **Disk writers** (`state_worker`, `mru_worker`, `rescue_worker`) — the
   manager only fills a latest-wins slot; the disk I/O (state, launcher MRU,
   `rescue.lst`) runs here, so a slow disk never delays a command.
