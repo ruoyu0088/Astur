@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Astur — Tiling window manager for Windows 10 and 11</title>
-  <meta name="description" content="Astur is a fast, free tiling window manager for Windows 10 and 11. One portable .exe, six layouts, up to 20 workspaces, Alt-drag anywhere, a Niri-style scrolling layout and a per-monitor status bar.">
+  <meta name="description" content="Astur is a fast, free tiling window manager for Windows 10 and 11. One portable .exe, nine layouts, up to 20 workspaces, Alt-drag anywhere, a Niri-style scrolling layout and a per-monitor status bar.">
   <meta name="theme-color" content="#0b0d14">
   <link rel="canonical" href="https://ruoyu0088.github.io/Astur/">
   <link rel="icon" href="assets/astur.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Astur — Tiling window manager for Windows">
-  <meta property="og:description" content="Six layouts, up to 20 workspaces, Alt-drag anywhere and a Niri-style scrolling layout. One portable .exe, no installer.">
+  <meta property="og:description" content="Nine layouts, up to 20 workspaces, Alt-drag anywhere and a Niri-style scrolling layout. One portable .exe, no installer.">
   <meta property="og:url" content="https://ruoyu0088.github.io/Astur/">
   <meta property="og:image" content="https://ruoyu0088.github.io/Astur/assets/screens/hero-desktop.png">
   <meta name="twitter:card" content="summary_large_image">
@@ -49,7 +49,7 @@
     <div class="wrap">
       <span class="eyebrow"><span class="dot"></span> Windows 10 / 11 · Free and open source</span>
       <h1>Your windows,<br><span class="accent">already in place.</span></h1>
-      <p class="hero-sub">Astur is a tiling window manager for Windows. Hold <strong class="hero-key">Right Alt</strong> to move or resize anything, and every window finds its slot. Six layouts, up to 20 workspaces, a Niri-style scrolling strip, and motion that feels like part of the OS.</p>
+      <p class="hero-sub">Astur is a tiling window manager for Windows. Hold <strong class="hero-key">Right Alt</strong> to move or resize anything, and every window finds its slot. Nine layouts, up to 20 workspaces, a Niri-style scrolling strip, and motion that feels like part of the OS.</p>
       <div class="hero-actions">
         <a class="btn btn-primary" href="https://github.com/ruoyu0088/Astur/releases/latest">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14"/></svg>
@@ -58,7 +58,7 @@
         <a class="btn" href="docs.html">Read the docs</a>
       </div>
       <div class="hero-meta">
-        <span>Latest release v2.8.0</span>
+        <span>Latest release v2.9.1</span>
         <span>Portable .exe, no installer</span>
         <span>No admin required</span>
         <span>Apache-2.0</span>
@@ -115,7 +115,7 @@
               <div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="name">PowerShell</span></div>
               <div class="win-body">
                 <div><span class="prompt">PS</span> <span class="path">~</span>&gt; cargo run -p astur</div>
-                <div>   Compiling astur v2.8.0</div>
+                <div>   Compiling astur v2.9.1</div>
                 <div>    Finished release [optimized]</div>
                 <div>     Running target\release\astur.exe</div>
               </div>
@@ -138,7 +138,7 @@
     <div class="trust">
       <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg> One portable executable</span>
       <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg> No installer, no admin</span>
-      <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg> Under 1 MB download</span>
+      <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg> Portable ~2 MB executable</span>
       <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg> Config hot-reloads on save</span>
       <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg> Open source, Apache-2.0</span>
     </div>
@@ -161,8 +161,8 @@
         </article>
         <article class="card">
           <span class="icon green"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg></span>
-          <h3>Six layouts, per monitor</h3>
-          <p>Dwindle, master, columns, grid, monocle and a Niri-style scrolling strip. Pick one for the whole desktop, one per monitor, or one per workspace. Every layout is a keypress away in Settings or IPC.</p>
+          <h3>Nine layouts, per workspace</h3>
+          <p>Dwindle, master, columns, rows, grid, monocle, scrolling, mosaic and floating. Set a default, override per monitor or per workspace, or switch live with the bar-anchored layout picker (Alt + Y).</p>
           <a class="more" href="#layouts">Compare layouts</a>
         </article>
         <article class="card">
@@ -180,7 +180,7 @@
         <article class="card">
           <span class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="5" rx="1"/><path d="M6 6.5h.01M9 6.5h.01M16 6.5h2M6 6.5h4"/><rect x="3" y="12" width="18" height="8" rx="1"/><path d="M7 16h4M7 18h7"/></svg></span>
           <h3>A bar that earns its space</h3>
-          <p>A per-monitor status bar with three widget zones: workspaces, title, app buttons, CPU, RAM, battery, network, volume, keyboard layout, disk, uptime, music and your own command output. Seven palettes, four shapes.</p>
+          <p>A per-monitor status bar with three widget zones, live per-window icons, a focused-monitor workspace ring, a click-to-switch layout picker, and targeted media controls without global hotkeys. Seven palettes, four shapes.</p>
           <a class="more" href="#bar">Meet the bar</a>
         </article>
         <article class="card">
@@ -213,8 +213,8 @@
     <div class="wrap">
       <div class="section-head">
         <span class="kicker">Layouts</span>
-        <h2>Six ways to share a screen.</h2>
-        <p>Layout is data, not a mode you get stuck in. Set a default, override it for one monitor, or override it again for one workspace. Windows re-tile as soon as the layout changes.</p>
+        <h2>Nine ways to share a screen.</h2>
+        <p>Layout is data, not a mode you get stuck in. Set a default, override per monitor or per workspace, or press <b>Alt + Y</b> (or click the bar's layout widget) to open the bar-anchored layout picker with live preview.</p>
       </div>
       <div class="layout-grid">
         <article class="layout-card">
@@ -263,6 +263,27 @@
           <h3>Scrolling</h3>
           <p>A horizontal strip of columns. Keep opening windows; the ones past the edge are a scroll away, not hidden.</p>
         </article>
+        <article class="layout-card">
+          <div class="diagram d-rows" aria-hidden="true">
+            <div class="pane accent"></div><div class="pane"></div><div class="pane"></div>
+          </div>
+          <h3>Rows</h3>
+          <p>Full-width horizontal strips stacked top to bottom. Handy for terminals, logs and tall portrait monitors.</p>
+        </article>
+        <article class="layout-card">
+          <div class="diagram d-mosaic" aria-hidden="true">
+            <div class="pane accent m1"></div><div class="pane m2"></div><div class="pane m3"></div><div class="pane m4"></div>
+          </div>
+          <h3>Mosaic</h3>
+          <p>A centred cluster that keeps each window's natural size. Alt + S pulls a window to the middle; Alt + Z / C resizes it.</p>
+        </article>
+        <article class="layout-card">
+          <div class="diagram d-floating" aria-hidden="true">
+            <div class="pane f1"></div><div class="pane f3"></div><div class="pane accent f2"></div>
+          </div>
+          <h3>Floating</h3>
+          <p>Astur places nothing on that workspace. Keep one free-form desk alongside your tiled workspaces.</p>
+        </article>
       </div>
     </div>
   </section>
@@ -280,6 +301,7 @@
           <li><b>Shared or independent.</b> Number workspaces across all monitors, or give every monitor its own set.</li>
           <li><b>Alt + P swaps two workspaces.</b> The next key picks the other one; digits, workspace keys, or Alt + A / Alt + D work.</li>
           <li><b>Three keys, two screens.</b> <code>switch_ws_monitors</code> keeps Alt + L / ; / ' on the monitors you list, so a laptop docked to two externals does not rotate through all three.</li>
+          <li><b>Apps are followed across workspaces.</b> Open a link into a browser sitting on another workspace and Astur switches straight to it.</li>
           <li><b>Names, icons and wallpapers.</b> The bar can show a number, a name, an icon, or the apps open in each workspace.</li>
         </ul>
         <a class="btn" href="docs.html#workspaces">Workspaces in detail</a>
@@ -322,7 +344,8 @@
           <li><b>Move and resize it anywhere.</b> Alt + left-drag moves a floating window; Alt + right-drag resizes from the nearest corner.</li>
           <li><b>Its own border colour.</b> Floating and focused can look different from tiled windows, so a dialog never disappears into the layout.</li>
           <li><b>Automatic exceptions.</b> Per-app rules float dialogs, ignore tool windows, or send an app straight to a workspace and monitor.</li>
-          <li><b>Alt + T turns tiling off entirely.</b> The current layout is remembered when you turn it back on.</li>
+          <li><b>Opens and moves centred.</b> Floating windows appear centred in the workspace they belong to, keeping their own size.</li>
+          <li><b>Alt + T turns tiling off entirely</b> — or assign the <code>floating</code> layout to just one workspace.</li>
         </ul>
         <a class="btn" href="docs.html#floating">Floating and rules</a>
       </div>
@@ -349,7 +372,8 @@
         <ul>
           <li><b>Widths are fractions of the screen.</b> Two half-width columns, three at a third, or one full-width window.</li>
           <li><b>Stack and tab.</b> Put several windows in one column, split its height, or turn the column into a tab bar.</li>
-          <li><b>Peek, don't leak.</b> A partially visible column peeks only where there is no neighbouring monitor; otherwise it parks outside the virtual screen.</li>
+          <li><b>Move columns or step across them.</b> <code>scroll_move</code> switches between swapping whole columns and stepping windows between neighbours; narrow strips sit centred.</li>
+          <li><b>Peek, don't leak.</b> Overhanging columns stay tucked behind neighbouring monitors' windows; off-screen columns park outside the virtual screen.</li>
           <li><b>Focus drives the view.</b> Alt + Left / Right moves between columns; Alt + X centres the focused one.</li>
         </ul>
         <a class="btn" href="docs.html#scrolling">Scrolling reference</a>
@@ -373,8 +397,8 @@
         <ul>
           <li><b>Widgets:</b> workspaces, apps, title, layout, CPU, RAM, network, volume, battery, date, clock, media, keyboard, disk, uptime, custom command, media controls and the logo.</li>
           <li><b>Shapes:</b> a full-width strip, a floating rounded bar, rounded islands per zone, or a pill per widget. Seven palettes, each with a light and dark variant.</li>
-          <li><b>Clicks do things.</b> Every widget has left, right and middle actions: calendar, volume mixer, Task Manager, Windows Settings, or any command.</li>
-          <li><b>Auto-hide and per-monitor.</b> Hide it until the screen edge is touched, or show it only on the screens you choose.</li>
+          <li><b>Clicks do things.</b> Every widget has left, right and middle actions: layout picker, calendar, volume mixer, Task Manager, Windows Settings, or targeted media controls (SMTC / <code>WM_APPCOMMAND</code>, no global hotkeys).</li>
+          <li><b>Live icons and focus ring.</b> App buttons read each window's own icon and follow changes; on multi-monitor setups a subtle ring marks which bar has the keyboard.</li>
         </ul>
         <a class="btn" href="docs.html#bar">Configure the bar</a>
       </div>
@@ -490,7 +514,7 @@
               <div class="key u1 mark k-blue"><span class="cap">E</span><span class="fn">fill</span></div>
               <div class="key u1 mark k-purple scroll"><span class="cap">R</span><span class="fn tile">width</span><span class="fn scroll">width</span></div>
               <div class="key u1 mark k-blue"><span class="cap">T</span><span class="fn">tiling</span></div>
-              <div class="key u1"><span class="cap">Y</span></div>
+              <div class="key u1 mark k-orange"><span class="cap">Y</span><span class="fn">layout</span></div>
               <div class="key u1"><span class="cap">U</span></div>
               <div class="key u1"><span class="cap">I</span></div>
               <div class="key u1"><span class="cap">O</span></div>
@@ -578,7 +602,7 @@
         </div>
       </div>
 
-      <p style="margin-top:22px;color:var(--muted);font-size:.9rem">Green keys switch workspaces. <b>1–0</b> go to a workspace; <b>, . /</b> jump to the first three workspaces of the monitor you are on, and <b>L ; '</b> to the first three of the next monitor (or the next screen in <code>switch_ws_monitors</code>). <b>V</b> brings back every minimized window on the workspace. Shift + a workspace number moves the focused window there. Some keys change meaning on a scrolling monitor: Z / C resize columns, R cycles widths, X centres, and [ / ] stack windows. <a href="docs.html#hotkeys">See the complete hotkey table</a>.</p>
+      <p style="margin-top:22px;color:var(--muted);font-size:.9rem">Green keys switch workspaces. <b>1–0</b> go to a workspace; <b>, . /</b> jump to the first three workspaces of the monitor you are on, and <b>L ; '</b> to the first three of the next monitor (or the next screen in <code>switch_ws_monitors</code>). <b>Y</b> opens the bar-anchored layout picker with live preview. <b>V</b> brings back every minimized window on the workspace. Shift + a workspace number moves the focused window there. Some keys change meaning on a scrolling monitor: Z / C resize columns, R cycles widths, X centres, and [ / ] stack windows. <a href="docs.html#hotkeys">See the complete hotkey table</a>.</p>
     </div>
   </section>
 

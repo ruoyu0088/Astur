@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Documentation — Astur</title>
-  <meta name="description" content="The Astur manual: tiling, six layouts, scrolling columns, workspaces, floating windows, the status bar, launcher, system menu, every default hotkey and the configuration files.">
+  <meta name="description" content="The Astur manual: tiling, nine layouts, the layout picker popup, scrolling columns, workspaces, floating windows, the status bar, targeted media controls, launcher, system menu, every default hotkey and the configuration files.">
   <meta name="theme-color" content="#0b0d14">
   <link rel="canonical" href="https://ruoyu0088.github.io/Astur/docs.html">
   <link rel="icon" href="assets/astur.svg" type="image/svg+xml">
@@ -44,9 +44,9 @@
       <h1>Astur, end to end.</h1>
       <p>Every feature, every default shortcut, and the two text files that control it all. Written for people who want to use Astur, not build it.</p>
       <div class="docs-meta">
-        <span>For Astur v2.8.0</span>
+        <span>For Astur v2.9.1</span>
         <span>Windows 10 and 11</span>
-        <span>6 layouts</span>
+        <span>9 layouts</span>
         <span>Up to 20 workspaces</span>
       </div>
     </div>
@@ -104,7 +104,7 @@
           <table>
             <tbody>
               <tr><th>Windows</th><td>Windows 10 (64-bit, 22H2 or later) or Windows 11</td></tr>
-              <tr><th>Disk</th><td>About 1 MB for the executable, plus your configuration files</td></tr>
+              <tr><th>Disk</th><td>About 2 MB for the executable, plus your configuration files</td></tr>
               <tr><th>Privileges</th><td>None. Astur runs as a normal user; admin windows are simply left alone</td></tr>
               <tr><th>Runtimes</th><td>None. The executable is self-contained</td></tr>
             </tbody>
@@ -155,6 +155,7 @@
               <tr><td><kbd>Alt</kbd> + <kbd>Space</kbd></td><td>The launcher opens. Type a few letters of an app and press Enter.</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>M</kbd></td><td>The system menu opens: lock, sleep, restart, shutdown, settings and Astur actions.</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>1</kbd>, then <kbd>Alt</kbd> + <kbd>2</kbd></td><td>Two separate workspaces. Each keeps its own windows and layout.</td></tr>
+              <tr><td><kbd>Alt</kbd> + <kbd>Y</kbd></td><td>Opens the bar-anchored layout picker with live preview over all nine layouts.</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>T</kbd></td><td>Tiling turns off; windows stop being placed. Press it again to re-tile.</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>F</kbd></td><td>The focused window floats; the tiled windows close the gap behind it.</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>P</kbd>, then a workspace number</td><td>Swap mode: the two workspaces exchange all their windows.</td></tr>
@@ -191,8 +192,8 @@
             <thead><tr><th>Shortcut</th><th>Action</th></tr></thead>
             <tbody>
               <tr><td><kbd>Alt</kbd> + <kbd>Shift</kbd> + arrows</td><td>Move the focused window in that direction; at a monitor edge it crosses to the neighbouring monitor.</td></tr>
-              <tr><td><kbd>Alt</kbd> + <kbd>Z</kbd> / <kbd>C</kbd></td><td>Shrink / grow the master column in the <code>master</code> layout. On a scrolling monitor these resize the column instead.</td></tr>
-              <tr><td><kbd>Alt</kbd> + <kbd>S</kbd></td><td>Promote the focused window to master.</td></tr>
+              <tr><td><kbd>Alt</kbd> + <kbd>Z</kbd> / <kbd>C</kbd></td><td>Shrink / grow the master column in <code>master</code>, resize the focused split in <code>dwindle</code>, resize the window's natural size in <code>mosaic</code>, or resize columns when scrolling.</td></tr>
+              <tr><td><kbd>Alt</kbd> + <kbd>S</kbd></td><td>Promote the focused window to master (in <code>mosaic</code>, move it toward the middle; when scrolling, toggle full width).</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>E</kbd></td><td>Maximize this workspace: every tiled window covers the work area, the focused one on top; again to go back. The layout is untouched.</td></tr>
             </tbody>
           </table>
@@ -212,13 +213,13 @@
           </table>
         </div>
 
-        <h3>Borders and dimming</h3>
-        <p>Tiled windows can carry a coloured border, and unfocused windows can be dimmed so the focused one is obvious at a glance. A floating window can take its own border colour, separate from the tiled colour, which makes dialogs and settings windows easy to pick out. Both are appearance settings; they never affect placement.</p>
+        <h3>Borders, gaps and dimming</h3>
+        <p>Tiled windows can carry a coloured border, and unfocused windows can be dimmed so the focused one is obvious at a glance. A floating window can take its own border colour, separate from the tiled colour, which makes dialogs and settings windows easy to pick out. Outer gaps can be one number or four CSS-order edges (<code>top, right, bottom, left</code> in <code>outer_gap</code>, with per-monitor overrides in <code>monitor_outer_gaps</code>).</p>
       </section>
 
       <section id="layouts" class="doc-section">
         <h2>Layouts</h2>
-        <p class="doc-lead">Six layouts share the same windows and the same shortcuts. Switching layout re-tiles the current monitor immediately; it does not reopen or move windows to another workspace.</p>
+        <p class="doc-lead">Nine layouts share the same windows and the same shortcuts. Switching layout re-tiles the active workspace immediately; it does not reopen or move windows to another workspace.</p>
 
         <div class="table-wrap">
           <table>
@@ -243,6 +244,12 @@
                 <td>Arrows, <kbd>Shift</kbd>+arrows</td>
               </tr>
               <tr>
+                <td><b>rows</b></td>
+                <td>Equal-height full-width horizontal strips stacked top to bottom.</td>
+                <td>Terminals, build logs and vertical / portrait monitors.</td>
+                <td>Arrows, <kbd>Shift</kbd>+arrows</td>
+              </tr>
+              <tr>
                 <td><b>grid</b></td>
                 <td>A balanced rows-and-columns grid.</td>
                 <td>Dashboards, monitors, many similar windows.</td>
@@ -260,6 +267,18 @@
                 <td>Many windows in a linear workflow, Niri-style.</td>
                 <td><a href="#scrolling">See the scrolling reference</a></td>
               </tr>
+              <tr>
+                <td><b>mosaic</b></td>
+                <td>GNOME-style centred cluster keeping each window's natural size.</td>
+                <td>Large monitors where windows should stay at comfortable proportions.</td>
+                <td><kbd>Z</kbd>/<kbd>C</kbd> size, <kbd>S</kbd> centre, drag to slot</td>
+              </tr>
+              <tr>
+                <td><b>floating</b></td>
+                <td>Astur leaves windows where they are on that workspace and unparks any strip-parked windows.</td>
+                <td>A free-form desk alongside your tiled workspaces.</td>
+                <td><kbd>Alt</kbd> + drag / right-drag</td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -276,7 +295,15 @@
 <span class="c"># Per workspace, by workspace number. Empty = that monitor's layout.</span>
 <span class="k">workspace_layouts</span> = <span class="v">, grid, , , , scrolling</span></div>
         <p>An empty entry or <code>default</code> means “inherit the level below”. So workspace 2 uses grid, workspace 6 uses scrolling, and every other workspace uses its monitor's layout, which in turn falls back to <code>layout</code>.</p>
-        <p>Switching layout at runtime changes the <b>focused monitor only</b> and lasts until the next configuration reload, which puts the file back in charge. The bar's layout widget always shows each monitor's current layout, including the focused column number on scrolling monitors (<code>scrolling 2/5</code>).</p>
+        <p>Switching layout at runtime changes the <b>active workspace only</b> (leaving sibling workspaces and <kbd>Alt</kbd>+<kbd>E</kbd>'s temporary maximize state clean) and lasts until the next configuration reload, which puts the file back in charge. The bar's layout widget always shows each monitor's active layout, appends a marker while <kbd>Alt</kbd>+<kbd>E</kbd> is active, and shows the focused column number on scrolling workspaces (<code>scrolling 2/5</code>).</p>
+
+        <h3>Layout picker popup</h3>
+        <p><kbd>Alt</kbd> + <kbd>Y</kbd> (<code>key_cycle_layout</code>) or left-clicking the bar's <code>layout</code> widget opens a compact layout picker anchored directly above or below that widget, highlighting the current layout with a dot:</p>
+        <ul>
+          <li><b>Hold the main key and tap <kbd>Y</kbd> / <kbd>Shift</kbd>+<kbd>Y</kbd></b> to step through layouts with live preview; release the main key to confirm and close.</li>
+          <li><b>Tap <kbd>Alt</kbd>+<kbd>Y</kbd> and release</b> (or click the bar widget) to keep the menu open, then use <kbd>Up</kbd>/<kbd>Down</kbd> (live preview; press <kbd>Enter</kbd> to confirm), <kbd>1</kbd>…<kbd>9</kbd> (jump and close), or click an entry directly. Mouse hover highlights without triggering preview.</li>
+          <li><b><kbd>Esc</kbd></b> cancels and restores the workspace's original layout.</li>
+        </ul>
       </section>
 
       <section id="workspaces" class="doc-section">
@@ -347,6 +374,9 @@
 <span class="k">workspace_wallpapers</span> =</div>
         <p>The bar chooses what a workspace mark shows: numbers, names, icons or both (<code>workspace_label</code>), plus optional app icons for the windows inside (<code>workspace_apps</code>).</p>
 
+        <h3>Following windows across workspaces</h3>
+        <p>When an application surfaces one of its windows that lives on another workspace — for example, clicking a link that opens in a browser sitting on workspace 3 — Astur switches to that workspace and focuses it instead of leaving it drawn over the active tiles. Background toasts and splashes that Astur never hid leave the workspace alone.</p>
+
         <h3>Persistence</h3>
         <p>By default Astur remembers the active workspace and the order in which you used windows (<code>persist_state = true</code>), so a restart puts you back where you were rather than on workspace 1. Quitting still restores every window first.</p>
       </section>
@@ -382,7 +412,7 @@
             <tbody>
               <tr><td><kbd>Alt</kbd> + <kbd>Left</kbd> / <kbd>Right</kbd></td><td>Focus the previous / next column; at the end of the strip, move to the next monitor.</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>Up</kbd> / <kbd>Down</kbd></td><td>Focus the window above / below inside the column; in a tabbed column, the previous / next tab.</td></tr>
-              <tr><td><kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>Left</kbd> / <kbd>Right</kbd></td><td>Move the focused column; at the end, the window moves to the next monitor.</td></tr>
+              <tr><td><kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>Left</kbd> / <kbd>Right</kbd></td><td>Move the focused column (with <code>scroll_move = column</code>) or step the window into/out of neighbouring columns (<code>scroll_move = stack</code>); at the end, move to the next monitor.</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>Up</kbd> / <kbd>Down</kbd></td><td>Move a window up / down in its column; reorder tabs in a tabbed column.</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>D</kbd> / <kbd>A</kbd></td><td>Focus the next / previous window.</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>D</kbd> / <kbd>A</kbd></td><td>Move the column right / left.</td></tr>
@@ -396,7 +426,7 @@
         <p><kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd> turns a column into tabs: one window at a time under a tab bar, with an icon and title per tab. Click a tab to switch; Alt-drag the bar to move the whole column. Press it again to go back to stacked windows.</p>
 
         <h3>Peek, park, and other monitors</h3>
-        <p>A column partly past the screen edge <b>peeks</b>: it is left where it is, even when a monitor sits on that side, so it can hang onto the neighbouring display. A column completely outside its own monitor is <b>parked</b> outside the virtual screen. Parked windows keep their taskbar button and Alt+Tab entry; activating one scrolls it into view.</p>
+        <p>A column partly past the screen edge <b>peeks</b>: when it hangs onto a neighbouring monitor, Astur tucks it behind that monitor's windows instead of letting it pop over them. A strip narrower than the screen sits centred. A column completely outside its own monitor is <b>parked</b> outside the virtual screen. Parked windows keep their taskbar button and Alt+Tab entry; activating one scrolls it into view.</p>
         <p>Parking is not a hiding place you can lose windows in. Quitting, relaunching after a crash, turning tiling off, or switching the monitor to another layout brings every parked window back on screen.</p>
 
         <h3>Centring</h3>
@@ -416,7 +446,7 @@
         <ul>
           <li><kbd>Alt</kbd> + wheel focuses columns; wheel down moves right. Add Shift to move the column instead.</li>
           <li><kbd>Alt</kbd> + horizontal wheel or a touchpad swipe focuses left / right, one column per gesture.</li>
-          <li>While Alt-dragging a window, drop it on the left or right quarter to create a new column beside the target; drop it in the middle to stack it into that column.</li>
+          <li>While Alt-dragging a window, drop it on the left or right quarter (or in a gap between columns) to insert a new column beside the nearer column; drop it in the middle to stack it into that column.</li>
           <li>While Alt-right-dragging, the side edges resize the column width; the top and bottom edges resize the window's height.</li>
         </ul>
 
@@ -426,6 +456,7 @@
 <span class="k">scroll_width_presets</span> = <span class="v">0.333, 0.5, 0.667, 1.0</span>
 <span class="k">scroll_height_presets</span> = <span class="v">0.333, 0.5, 0.667</span>
 <span class="k">scroll_center</span> = <span class="v">never</span>
+<span class="k">scroll_move</span> = <span class="v">column</span>
 <span class="k">tab_bar_height</span> = <span class="v">26</span></div>
         <p>To use scrolling on one monitor only, leave <code>layout</code> as it is and set that monitor's entry in <code>monitor_layouts</code>, for example <code>monitor_layouts = scrolling, , dwindle</code>.</p>
       </section>
@@ -434,7 +465,7 @@
         <h2>Floating windows</h2>
         <p class="doc-lead">Tiling is the default, not a rule. Any window can leave the layout, keep its own size and position, and still be moved with the same Alt-drag that works everywhere else.</p>
 
-        <p><kbd>Alt</kbd> + <kbd>F</kbd> toggles floating for the focused window. The tiled windows behind it close the gap immediately; the floating window stays on top of the layout and is not resized when other windows open or close. Press <kbd>Alt</kbd> + <kbd>F</kbd> again to drop it back into the next free slot.</p>
+        <p><kbd>Alt</kbd> + <kbd>F</kbd> toggles floating for the focused window. The tiled windows behind it close the gap immediately; the floating window stays on top of the layout and is not resized when other windows open or close. Press <kbd>Alt</kbd> + <kbd>F</kbd> again to drop it back into the next free slot. Floating windows open and move centred in their destination workspace (keeping their size, shrunk only if larger than the work area), and dragging a float or a window on a <code>floating</code> workspace onto another monitor re-homes it there.</p>
 
         <h3>Moving and resizing</h3>
         <p><kbd>Alt</kbd> + left-drag moves the window by any part of its surface. <kbd>Alt</kbd> + right-drag resizes from the nearest corner — Astur picks the corner from the pointer's position, not from which edge you grabbed. A red bracket shows the corner in use.</p>
@@ -466,8 +497,8 @@
 <span class="k">float_classes</span> = <span class="v">#32770, MsiDialogCloseClass</span></div>
         <p><code>#32770</code> is the standard Windows dialog class, so it floats message boxes and many app dialogs in one line. Rules apply to windows that open later and to windows that are already open when Astur starts.</p>
 
-        <h3>Tiling off entirely</h3>
-        <p><kbd>Alt</kbd> + <kbd>T</kbd> turns tiling off without closing or moving anything. New windows are left where the application puts them. Turn it back on and the current workspace is tiled again. This is the quick way to step out of the layout for a game, a presentation or a one-off task.</p>
+        <h3>Tiling off entirely, or per workspace</h3>
+        <p><kbd>Alt</kbd> + <kbd>T</kbd> turns tiling off without closing or moving anything. New windows are left where the application puts them. Turn it back on and the current workspace is tiled again. If you only want one workspace left free-form while the rest stay tiled, assign it the <code>floating</code> layout via <code>workspace_layouts</code> or the layout picker (<kbd>Alt</kbd> + <kbd>Y</kbd>).</p>
       </section>
 
       <section id="bar" class="doc-section">
@@ -489,10 +520,10 @@
           <table>
             <thead><tr><th>Widget</th><th>What it shows</th></tr></thead>
             <tbody>
-              <tr><td><code>workspaces</code></td><td>A pill per workspace: number, name, icon or app icons. Click to switch; scroll to cycle.</td></tr>
-              <tr><td><code>apps</code></td><td>Buttons for the open windows on this monitor. Click to focus.</td></tr>
+              <tr><td><code>workspaces</code></td><td>A pill per workspace: number, name, icon or app icons. On multi-monitor setups a thin ring (<code>focus_border</code>) marks which bar has the keyboard. Click to switch; scroll to cycle.</td></tr>
+              <tr><td><code>apps</code></td><td>Buttons for the open windows on this monitor, showing each window's own icon and updating live when an app swaps it. Click to focus.</td></tr>
               <tr><td><code>title</code></td><td>The focused window's title or app name.</td></tr>
-              <tr><td><code>layout</code></td><td>The monitor's layout, and the focused column on scrolling monitors.</td></tr>
+              <tr><td><code>layout</code></td><td>The active workspace's layout, the maximize marker during <kbd>Alt</kbd>+<kbd>E</kbd>, and the focused column on scrolling workspaces. Left-click opens the layout picker.</td></tr>
               <tr><td><code>cpu</code>, <code>mem</code></td><td>Processor and memory use, updated about every two seconds.</td></tr>
               <tr><td><code>net</code></td><td>Network speed, or a wifi / ethernet glyph.</td></tr>
               <tr><td><code>volume</code></td><td>Volume level and mute. Scroll to adjust; click to mute.</td></tr>
@@ -501,7 +532,7 @@
               <tr><td><code>disk</code></td><td>Free space on the chosen drive (<code>disk_drive</code>).</td></tr>
               <tr><td><code>uptime</code></td><td>Time since the last boot.</td></tr>
               <tr><td><code>date</code>, <code>clock</code></td><td>Date and time, with configurable formats and optional seconds.</td></tr>
-              <tr><td><code>media</code>, <code>media_controls</code></td><td>The current track and transport buttons.</td></tr>
+              <tr><td><code>media</code>, <code>media_controls</code></td><td>The current track and targeted previous / play-pause / next buttons (no global hotkeys; works even while the player is in the system tray).</td></tr>
               <tr><td><code>custom</code></td><td>The output of your own command, refreshed on its own interval.</td></tr>
               <tr><td><code>logo</code></td><td>The Astur mark.</td></tr>
               <tr><td><code>separator</code>, <code>spacer</code></td><td>A line, dot or powerline arrow; a fixed gap (not flexible space).</td></tr>
@@ -530,7 +561,7 @@
 <span class="k">clock_click</span> = <span class="v">calendar</span>
 <span class="k">cpu_right_click</span> = <span class="v">launch wt</span>
 <span class="k">volume_click</span> = <span class="v">mute</span></div>
-        <p>Out of the box, the clock and date open the calendar, volume mutes, battery and network open the Windows quick settings, CPU and RAM open Task Manager, and right-clicking most widgets opens the matching Windows Settings page. Settings exposes the same actions as drop-downs, including “Go to workspace…” and “Open an app or command…”.</p>
+        <p>Out of the box, <code>layout</code> opens the layout picker (<code>layout_menu</code>), the clock and date open the calendar, volume mutes, battery and network open the Windows quick settings, CPU and RAM open Task Manager, and right-clicking most widgets opens the matching Windows Settings page. Settings exposes the same actions as drop-downs (including <code>next_layout</code>, <code>previous_layout</code>, “Go to workspace…” and “Open an app or command…”).</p>
 
         <h3>Per monitor and auto-hide</h3>
         <p><code>monitors = all</code>, <code>primary</code> or a list such as <code>1 3</code> decides which screens get a bar. <code>autohide = true</code> slides the bar away and releases its reserved space; move the pointer to that screen edge to reveal it. On a mixed-DPI setup the bar is scaled per monitor, so a 100% and a 150% screen both look right.</p>
@@ -549,6 +580,16 @@
 
         <h3>Custom text and commands</h3>
         <p>The <code>custom</code> widget runs a command in the background on its own interval and shows the first line of output. It never blocks the bar: a slow command is killed after five seconds and the previous text stays. <code>disk</code> shows the free space of <code>disk_drive</code>. Both are ordinary widgets, so they can sit in any zone and have click actions like the rest.</p>
+
+        <h3>Targeted media controls</h3>
+        <p>With <code>media_enabled = true</code> in <code>astur.conf</code>, the <code>media</code> and <code>media_controls</code> widgets track and control the player you choose directly — without registering or injecting global hotkeys, so browser tabs and elevated foreground windows never swallow clicks:</p>
+        <div class="config-block"><span class="file">astur.conf</span>
+<span class="k">media_enabled</span> = <span class="v">true</span>
+<span class="k">media_players</span> = <span class="v">MusicPlayer2.exe, spotify.exe, vlc.exe</span>
+<span class="k">media_play_pause_key</span> = <span class="v">auto</span>
+<span class="k">media_next_key</span> = <span class="v">auto</span>
+<span class="k">media_prev_key</span> = <span class="v">auto</span></div>
+        <p><code>media_players</code> is matched in priority order (case-insensitive; empty uses the built-in list) and also finds players minimised to the system tray. Each <code>media_*_key</code> accepts <code>auto</code> (targeted Windows SMTC session, falling back to a posted <code>WM_APPCOMMAND</code> to the player window), <code>smtc</code>, <code>appcommand</code>, or a single key name (such as <code>Space</code>, <code>Left</code>, <code>Right</code>) posted only to the player window.</p>
 
         <h3>Taskbar hiding</h3>
         <p><code>hide_taskbar = true</code> makes the Windows taskbar invisible and click-through on every monitor, so tiles reach the screen edge. <kbd>Alt</kbd> + <kbd>K</kbd> reveals it for a moment. Quitting Astur always puts it back, whatever state it was in. This is opt-in and off by default.</p>
@@ -633,12 +674,13 @@
               <tr><td><kbd>Alt</kbd> + <kbd>Space</kbd></td><td>Launcher and file search.</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>M</kbd></td><td>System menu.</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>T</kbd></td><td>Toggle tiling on / off.</td></tr>
+              <tr><td><kbd>Alt</kbd> + <kbd>Y</kbd></td><td>Open the bar-anchored layout picker (<kbd>Shift</kbd>+<kbd>Y</kbd> steps backwards).</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>D</kbd> / <kbd>A</kbd></td><td>Focus next / previous window.</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>D</kbd> / <kbd>A</kbd></td><td>Swap with next / previous window.</td></tr>
               <tr><td><kbd>Alt</kbd> + arrows</td><td>Focus by direction.</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>Shift</kbd> + arrows</td><td>Move the window by direction (across monitors).</td></tr>
-              <tr><td><kbd>Alt</kbd> + <kbd>Z</kbd> / <kbd>C</kbd></td><td>Shrink / grow the master column; resize columns when scrolling.</td></tr>
-              <tr><td><kbd>Alt</kbd> + <kbd>S</kbd></td><td>Promote to master; full-width column when scrolling.</td></tr>
+              <tr><td><kbd>Alt</kbd> + <kbd>Z</kbd> / <kbd>C</kbd></td><td>Shrink / grow the master column or dwindle split; resize natural size in mosaic; resize columns when scrolling.</td></tr>
+              <tr><td><kbd>Alt</kbd> + <kbd>S</kbd></td><td>Promote to master; move toward centre in mosaic; full-width column when scrolling.</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>E</kbd></td><td>Maximize this workspace (every tiled window full size, the focused one on top) / restore the layout.</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>K</kbd></td><td>Reveal the taskbar, if hiding is enabled.</td></tr>
               <tr><td><kbd>Alt</kbd> + <kbd>F</kbd></td><td>Toggle floating.</td></tr>
@@ -677,7 +719,7 @@
         </div>
 
         <h3>Rebinding</h3>
-        <p>Letter keys and the scrolling keys are single settings in <code>astur.conf</code>: <code>key_focus_next</code>, <code>key_focus_prev</code>, <code>key_shrink_master</code>, <code>key_grow_master</code>, <code>key_promote_master</code>, <code>key_toggle_tiling</code>, <code>key_toggle_float</code>, <code>key_close_window</code>, <code>key_minimize_window</code>, <code>key_cycle_width</code>, <code>key_center_column</code>, <code>key_consume_left</code>, <code>key_consume_right</code>, <code>key_fill_desktop</code>, <code>key_system_menu</code>, <code>key_swap_workspace</code> and <code>key_restore_all</code>. The workspace keys are <code>workspace_keys</code>, the six monitor-local keys are <code>key_switch_ws_1</code>…<code>key_switch_ws_6</code>, and <code>switch_ws_monitors</code> limits which screens the last three of them reach.</p>
+        <p>Letter keys and the scrolling keys are single settings in <code>astur.conf</code>: <code>key_focus_next</code>, <code>key_focus_prev</code>, <code>key_shrink_master</code>, <code>key_grow_master</code>, <code>key_promote_master</code>, <code>key_toggle_tiling</code>, <code>key_toggle_float</code>, <code>key_close_window</code>, <code>key_minimize_window</code>, <code>key_cycle_width</code>, <code>key_center_column</code>, <code>key_consume_left</code>, <code>key_consume_right</code>, <code>key_cycle_layout</code>, <code>key_fill_desktop</code>, <code>key_system_menu</code>, <code>key_swap_workspace</code> and <code>key_restore_all</code>. The workspace keys are <code>workspace_keys</code>, the six monitor-local keys are <code>key_switch_ws_1</code>…<code>key_switch_ws_6</code>, and <code>switch_ws_monitors</code> limits which screens the last three of them reach.</p>
         <p>Extra chords use <code>extra_hotkeys</code>, with the main key written as <code>MOD</code> and modifiers joined by <code>+</code>:</p>
         <div class="config-block"><span class="file">astur.conf</span>
 <span class="c"># chord|action|argument</span>
@@ -746,6 +788,7 @@
 <span class="k">layout</span> = <span class="v">dwindle</span>
 <span class="k">workspaces</span> = <span class="v">10</span>
 <span class="k">workspace_mode</span> = <span class="v">shared</span>
+<span class="c"># Single value or CSS 4-edge form: top, right, bottom, left</span>
 <span class="k">outer_gap</span> = <span class="v">8</span>
 <span class="k">inner_gap</span> = <span class="v">8</span>
 <span class="k">animations</span> = <span class="v">true</span>
@@ -837,13 +880,17 @@
           <p>Run it again. On startup it reads its rescue file and restores windows it had hidden or moved, then re-tiles. Quitting normally from the tray does the same restore immediately. If windows are left in an odd place, <b>Reload</b> re-applies the layout.</p>
         </details>
         <details>
+          <summary>A frozen app is on screen — why aren't my hotkeys reaching Astur?</summary>
+          <p>Astur posts its window moves asynchronously so a hung program cannot stall the window manager itself. However, if the frozen window still holds keyboard focus, Windows delivers keystrokes to it until focus moves elsewhere — click another window or the status bar, and hotkeys work again immediately.</p>
+        </details>
+        <details>
           <summary>Reporting a problem</summary>
           <p>Include the output of <code>astur.exe --check</code> and the relevant lines from <code>astur.log</code> (set <code>log_level = debug</code> only while reproducing). Say which layout, workspace mode and monitors were involved; those three explain most placement reports.</p>
         </details>
       </section>
 
       <div class="doc-foot">
-        <p>This page describes Astur v2.8.0. The configuration templates in <code>astur.conf</code> and <code>navbar.conf</code> are the final authority for defaults; if they disagree with this page, the files are right.</p>
+        <p>This page describes Astur v2.9.1. The configuration templates in <code>astur.conf</code> and <code>navbar.conf</code> are the final authority for defaults; if they disagree with this page, the files are right.</p>
         <a class="btn" href="#main">Back to top</a>
       </div>
 
