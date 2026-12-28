@@ -241,7 +241,8 @@ queues. Keep it that way — do not move work onto the hooks (main thread).
   COM thread (`COINIT_MULTITHREADED`) that runs targeted media controls
   (Windows SMTC session matched against `media_players`, targeted
   `WM_APPCOMMAND`, or targeted posted window key; never global hotkeys or
-  blocking the manager/hooks).
+  blocking the manager/hooks) and polls SMTC (with window-title fallback) for
+  the bar's `media` / `media_controls` widgets.
 - **Disk writers** (`state_worker`, `mru_worker`, `rescue_worker`) — the
   manager only fills a latest-wins slot; the disk I/O (state, launcher MRU,
   `rescue.lst`) runs here, so a slow disk never delays a command.

@@ -17669,16 +17669,98 @@ unsafe fn find_media_player_window(players: &[String]) -> Option<(isize, String)
     best.map(|(_, _, h, title)| (h, title))
 }
 
+/// Pick the winning SMTC candidate index from `(rank_in_players, is_playing)`
+/// pairs: an actively playing session beats a paused/stopped one, and ties
+/// follow the configured `media_players` order (smaller rank wins). Pure.
+fn pick_smtc_candidate(candidates: &[(usize, bool)]) -> Option<usize> {
+    candidates
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, &(rank, playing))| (!playing, rank))
+        .map(|(idx, _)| idx)
+}
+
+/// Find the best matching Windows SMTC session for `players` (preferring an
+/// actively playing session, then configured order). Must run on an MTA thread.
+fn smtc_pick_session(
+    players: &[String],
+) -> Option<(
+    String,
+    windows::Media::Control::GlobalSystemMediaTransportControlsSession,
+)> {
+    use windows::Media::Control::{
+        GlobalSystemMediaTransportControlsSessionManager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    };
+    let op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?;
+    let mgr = op.get().ok()?;
+    let sessions = mgr.GetSessions().ok()?;
+    let count = sessions.Size().ok()?;
+    let mut matched = Vec::new();
+    let mut keys = Vec::new();
+    for i in 0..count {
+        let Ok(s) = sessions.GetAt(i) else { continue };
+        let Ok(aumid) = s.SourceAppUserModelId() else {
+            continue;
+        };
+        let aumid = aumid.to_string();
+        let Some(rank) = players.iter().position(|p| smtc_app_matches(&aumid, p)) else {
+            continue;
+        };
+        let playing = s
+            .GetPlaybackInfo()
+            .ok()
+            .and_then(|info| info.PlaybackStatus().ok())
+            == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+        keys.push((rank, playing));
+        matched.push((aumid, s));
+    }
+    let best = pick_smtc_candidate(&keys)?;
+    Some(matched.swap_remove(best))
+}
+
+/// Read the current track title from the best matching Windows SMTC session.
+/// Returns `Some(title)` when a matching session exists (even if its title is
+/// empty), or `None` when no session matches `players`. Must run on an MTA thread.
+fn smtc_poll(players: &[String]) -> Option<String> {
+    let (_aumid, session) = smtc_pick_session(players)?;
+    let title = session
+        .TryGetMediaPropertiesAsync()
+        .and_then(|op| op.get())
+        .and_then(|props| props.Title())
+        .map(|t| t.to_string().trim().to_string())
+        .unwrap_or_default();
+    Some(title)
+}
+
 unsafe fn media_poll() {
     let players = MEDIA_PLAYERS.lock().unwrap().clone();
-    if let Some((h, title)) = find_media_player_window(&players) {
-        MEDIA_HWND.store(h, Ordering::Relaxed);
-        MEDIA_PRESENT.store(true, Ordering::Relaxed);
-        *MEDIA_TEXT.lock().unwrap() = title;
+    let (present, hwnd, title) = if let Some(smtc_title) = smtc_poll(&players) {
+        if !smtc_title.is_empty() {
+            (true, MEDIA_HWND.load(Ordering::Relaxed), smtc_title)
+        } else if let Some((h, win_title)) = find_media_player_window(&players) {
+            (true, h, win_title)
+        } else {
+            (true, 0, String::new())
+        }
+    } else if let Some((h, win_title)) = find_media_player_window(&players) {
+        (true, h, win_title)
     } else {
-        MEDIA_HWND.store(0, Ordering::Relaxed);
-        MEDIA_PRESENT.store(false, Ordering::Relaxed);
-        MEDIA_TEXT.lock().unwrap().clear();
+        (false, 0, String::new())
+    };
+    MEDIA_HWND.store(hwnd, Ordering::Relaxed);
+    let prev_present = MEDIA_PRESENT.swap(present, Ordering::Relaxed);
+    let text_changed = {
+        let mut slot = MEDIA_TEXT.lock().unwrap();
+        if *slot != title {
+            *slot = title;
+            true
+        } else {
+            false
+        }
+    };
+    if prev_present != present || text_changed {
+        bars_repaint();
     }
 }
 
@@ -17700,56 +17782,32 @@ fn queue_media_control(mgr: &Manager, action: MediaControlAction) {
     MEDIA_CTL_CV.notify_one();
 }
 
-/// Send a media action directly to the highest-priority Windows SMTC session
-/// matching `players`. Must run on an MTA thread (WinRT `IAsyncOperation::get`).
+/// Send a media action directly to the best matching Windows SMTC session
+/// for `players`. Must run on an MTA thread (WinRT `IAsyncOperation::get`).
 fn smtc_send(action: MediaControlAction, players: &[String]) -> bool {
-    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
-    let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
-        log_debug!("media SMTC: RequestAsync failed");
+    let Some((aumid, session)) = smtc_pick_session(players) else {
+        log_debug!("media {action:?}: no matching SMTC session");
         return false;
     };
-    let Ok(mgr) = op.get() else {
-        log_debug!("media SMTC: session manager unavailable");
-        return false;
+    let res = match action {
+        MediaControlAction::PlayPause => session.TryTogglePlayPauseAsync().and_then(|o| o.get()),
+        MediaControlAction::Next => session.TrySkipNextAsync().and_then(|o| o.get()),
+        MediaControlAction::Prev => session.TrySkipPreviousAsync().and_then(|o| o.get()),
     };
-    let Ok(sessions) = mgr.GetSessions() else {
-        return false;
-    };
-    let Ok(count) = sessions.Size() else {
-        return false;
-    };
-    let mut list = Vec::with_capacity(count as usize);
-    for i in 0..count {
-        if let Ok(s) = sessions.GetAt(i) {
-            if let Ok(aumid) = s.SourceAppUserModelId() {
-                list.push((aumid.to_string(), s));
-            }
+    match res {
+        Ok(true) => {
+            log_debug!("media {action:?}: SMTC ok ({aumid})");
+            true
+        }
+        Ok(false) => {
+            log_debug!("media {action:?}: SMTC refused ({aumid})");
+            false
+        }
+        Err(e) => {
+            log_debug!("media {action:?}: SMTC error ({aumid}): {e}");
+            false
         }
     }
-    for player in players {
-        if let Some((aumid, session)) = list.iter().find(|(a, _)| smtc_app_matches(a, player)) {
-            let res = match action {
-                MediaControlAction::PlayPause => {
-                    session.TryTogglePlayPauseAsync().and_then(|o| o.get())
-                }
-                MediaControlAction::Next => session.TrySkipNextAsync().and_then(|o| o.get()),
-                MediaControlAction::Prev => session.TrySkipPreviousAsync().and_then(|o| o.get()),
-            };
-            match res {
-                Ok(true) => {
-                    log_debug!("media {action:?}: SMTC ok ({aumid})");
-                    return true;
-                }
-                Ok(false) => {
-                    log_debug!("media {action:?}: SMTC refused ({aumid})");
-                }
-                Err(e) => {
-                    log_debug!("media {action:?}: SMTC error ({aumid}): {e}");
-                }
-            }
-        }
-    }
-    false
 }
 
 /// Post a targeted `WM_APPCOMMAND` directly to `hwnd` (async, never waits).
@@ -17784,68 +17842,92 @@ unsafe fn post_media_window_key(hwnd: HWND, vk: u32) -> bool {
 }
 
 /// Dedicated MTA worker that executes targeted media control requests (SMTC,
-/// WM_APPCOMMAND, or posted window key) without blocking the manager or hooks.
+/// WM_APPCOMMAND, or posted window key) and polls SMTC / window titles for the
+/// bar's `media` and `media_controls` widgets without blocking manager/hooks.
 fn media_control_worker() {
+    use std::time::Duration;
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
+    let mut next_poll = Instant::now();
     loop {
+        if EXITING.load(Ordering::Relaxed) {
+            return;
+        }
         let req = {
             let mut q = MEDIA_CTL_Q.lock().unwrap();
-            loop {
-                if EXITING.load(Ordering::Relaxed) {
-                    return;
+            if let Some(r) = q.pop_front() {
+                Some(r)
+            } else if !MEDIA_ON.load(Ordering::Relaxed) {
+                let _guard = MEDIA_CTL_CV.wait(q).unwrap();
+                next_poll = Instant::now();
+                continue;
+            } else {
+                let now = Instant::now();
+                if now >= next_poll {
+                    None
+                } else {
+                    let (mut guard, _) = MEDIA_CTL_CV
+                        .wait_timeout(q, next_poll.saturating_duration_since(now))
+                        .unwrap();
+                    guard.pop_front()
                 }
-                if let Some(r) = q.pop_front() {
-                    break r;
-                }
-                q = MEDIA_CTL_CV.wait(q).unwrap();
             }
         };
-        unsafe {
-            let resolve_hwnd = || -> Option<HWND> {
-                if req.hwnd != 0 {
-                    let h = hwnd_from(req.hwnd);
-                    if IsWindow(h).as_bool() {
-                        return Some(h);
+        if let Some(req) = req {
+            unsafe {
+                let resolve_hwnd = || -> Option<HWND> {
+                    if req.hwnd != 0 {
+                        let h = hwnd_from(req.hwnd);
+                        if IsWindow(h).as_bool() {
+                            return Some(h);
+                        }
                     }
-                }
-                find_media_player_window(&req.players).map(|(h, _)| {
-                    MEDIA_HWND.store(h, Ordering::Relaxed);
-                    hwnd_from(h)
-                })
-            };
-            match req.mode {
-                config::MediaControlMode::Auto => {
-                    if !smtc_send(req.action, &req.players) {
+                    find_media_player_window(&req.players).map(|(h, _)| {
+                        MEDIA_HWND.store(h, Ordering::Relaxed);
+                        hwnd_from(h)
+                    })
+                };
+                match req.mode {
+                    config::MediaControlMode::Auto => {
+                        if !smtc_send(req.action, &req.players) {
+                            if let Some(hwnd) = resolve_hwnd() {
+                                let _ = post_media_appcommand(hwnd, req.action);
+                            } else {
+                                log_debug!(
+                                    "media {:?}: no matching SMTC session or window",
+                                    req.action
+                                );
+                            }
+                        }
+                    }
+                    config::MediaControlMode::Smtc => {
+                        let _ = smtc_send(req.action, &req.players);
+                    }
+                    config::MediaControlMode::AppCommand => {
                         if let Some(hwnd) = resolve_hwnd() {
                             let _ = post_media_appcommand(hwnd, req.action);
                         } else {
-                            log_debug!(
-                                "media {:?}: no matching SMTC session or window",
-                                req.action
-                            );
+                            log_debug!("media {:?}: no matching player window", req.action);
+                        }
+                    }
+                    config::MediaControlMode::WindowKey(vk) => {
+                        if let Some(hwnd) = resolve_hwnd() {
+                            let _ = post_media_window_key(hwnd, vk);
+                        } else {
+                            log_debug!("media {:?}: no matching player window for key", req.action);
                         }
                     }
                 }
-                config::MediaControlMode::Smtc => {
-                    let _ = smtc_send(req.action, &req.players);
-                }
-                config::MediaControlMode::AppCommand => {
-                    if let Some(hwnd) = resolve_hwnd() {
-                        let _ = post_media_appcommand(hwnd, req.action);
-                    } else {
-                        log_debug!("media {:?}: no matching player window", req.action);
-                    }
-                }
-                config::MediaControlMode::WindowKey(vk) => {
-                    if let Some(hwnd) = resolve_hwnd() {
-                        let _ = post_media_window_key(hwnd, vk);
-                    } else {
-                        log_debug!("media {:?}: no matching player window for key", req.action);
-                    }
-                }
             }
+            // Refresh the track title shortly after a control click so the bar
+            // reflects a track skip without waiting out the full 2 s poll.
+            next_poll = Instant::now() + Duration::from_millis(250);
+            continue;
+        }
+        if MEDIA_ON.load(Ordering::Relaxed) && Instant::now() >= next_poll {
+            unsafe { media_poll() };
+            next_poll = Instant::now() + Duration::from_millis(2000);
         }
     }
 }
@@ -17954,13 +18036,6 @@ fn stats_worker() {
             // Speaker volume + mute for the volume widget.
             if VOL_ON.load(Ordering::Relaxed) {
                 volume_poll();
-            }
-            if MEDIA_ON.load(Ordering::Relaxed) {
-                media_poll();
-            } else {
-                MEDIA_TEXT.lock().unwrap().clear();
-                MEDIA_PRESENT.store(false, Ordering::Relaxed);
-                MEDIA_HWND.store(0, Ordering::Relaxed);
             }
         }
         next_poll = Instant::now() + std::time::Duration::from_millis(2000);
@@ -21506,8 +21581,7 @@ fn apply_bar_statics(cfg: &Config) {
             || cfg.bar_show_mem
             || cfg.bar_show_battery
             || cfg.bar_show_net
-            || cfg.bar_show_volume
-            || want_media,
+            || cfg.bar_show_volume,
         Ordering::Relaxed,
     );
     if !want_media {
@@ -21515,6 +21589,7 @@ fn apply_bar_statics(cfg: &Config) {
         MEDIA_PRESENT.store(false, Ordering::Relaxed);
         MEDIA_HWND.store(0, Ordering::Relaxed);
     }
+    MEDIA_CTL_CV.notify_one();
     let listed = |w: &str| bar_shows(cfg, w);
     DISK_ON.store(listed("disk"), Ordering::Relaxed);
     *DISK_ROOT.lock().unwrap() = cfg.bar_disk_drive.clone();
@@ -34782,7 +34857,17 @@ mod tests {
             "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic",
             "music.ui.exe"
         ));
+        assert!(smtc_app_matches(
+            "MusicPlayer.DesktopApp",
+            "MusicPlayer.DesktopApp"
+        ));
         assert!(!smtc_app_matches("Chrome", "MusicPlayer2.exe"));
+
+        // SMTC session selection prefers Playing over Paused, then rank order.
+        assert_eq!(pick_smtc_candidate(&[]), None);
+        assert_eq!(pick_smtc_candidate(&[(0, false), (1, true)]), Some(1));
+        assert_eq!(pick_smtc_candidate(&[(1, true), (0, true)]), Some(1));
+        assert_eq!(pick_smtc_candidate(&[(2, false), (0, false)]), Some(1));
 
         // Title cleanup strips player suffix and bare idle names.
         assert_eq!(
